@@ -1,0 +1,5 @@
+gascity (1.3.3.0) smurf; urgency=medium
+
+  * Initial Debian packaging.
+
+ -- Matthias Urlichs <matthias@urlichs.de>  Wed, 08 Jul 2026 08:45:48 +0200
