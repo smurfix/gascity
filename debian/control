@@ -1,0 +1,21 @@
+Source: gascity
+Section: utils
+Priority: optional
+Maintainer: Matthias Urlichs <matthias@urlichs.de>
+Build-Depends:
+ debhelper-compat (= 13),
+ golang-go (>= 1.26~),
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+Homepage: https://github.com/gastownhall/gascity
+Vcs-Git: https://github.com/gastownhall/gascity.git
+Vcs-Browser: https://github.com/gastownhall/gascity
+
+Package: gascity
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: Orchestration-builder SDK for multi-agent coding workflows
+ Gas City is a Go toolkit for composing multi-agent coding workflows.
+ It extracts the orchestration subsystems from Gas Town into a
+ configurable SDK where all role behavior is user-supplied configuration
+ and the SDK provides only infrastructure. The command-line tool is `gc`.
