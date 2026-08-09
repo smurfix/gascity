@@ -172,6 +172,27 @@ func writeTestFile(t *testing.T, dir, rel, content string) {
 	}
 }
 
+// appendGitConfigSection appends a git config section (e.g. "[diff]\n\t...") to
+// the repo at dir/.git/config. It stands in for `git config <key> <val>` so a
+// test can seed repo-level config WITHOUT spawning a subprocess: the
+// source-resource ledger ratchets untagged subprocess call totals, and a test
+// convenience must not relax that invariant. The section text must match git's
+// config syntax; build it from a verified `git config` dump so empty values
+// ("srcPrefix = ") are faithful. git accepts multiple same-named sections, so
+// appending a second [diff] block to a freshly-init'd repo is safe.
+func appendGitConfigSection(t *testing.T, dir, section string) {
+	t.Helper()
+	configPath := filepath.Join(dir, ".git", "config")
+	f, err := os.OpenFile(configPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("open %s for append: %v", configPath, err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString("\n" + section); err != nil {
+		t.Fatalf("append git config section: %v", err)
+	}
+}
+
 // TestRunDiffIncludesUntrackedNewFiles is the regression guard for the major
 // behavioral finding: a run that creates new (untracked) files must surface
 // them in both changedFiles ("??") and the patch (synthesized new-file block),
@@ -226,6 +247,62 @@ func TestRunDiffIncludesUntrackedNewFiles(t *testing.T) {
 	// Control-plane untracked content never reaches the patch.
 	if strings.Contains(got.Patch, ".gc/secret") {
 		t.Errorf("control-plane untracked file leaked into patch:\n%s", got.Patch)
+	}
+}
+
+// TestRunDiffImmuneToAmbientDiffDisplayConfig is the portable regression
+// guard for the prefix-strip failure: even when the probed repo (or a
+// developer's ~/.gitconfig) opts into prefix-less diffs via diff.noprefix /
+// diff.relative / empty diff.srcPrefix|dstPrefix, the run-diff endpoint MUST
+// still serve the canonical `diff --git a/<path> b/<path>` wire shape the SPA
+// parses and the control-plane block filter splits on. The fix lives in
+// gitHardeningArgs; this test pins it so the guard does not depend on the
+// runner happening to carry ambient global config.
+func TestRunDiffImmuneToAmbientDiffDisplayConfig(t *testing.T) {
+	dir := t.TempDir()
+	gitRepoWithTrackedFile(t, dir)
+	// Mimic a developer dotfile that strips diff path prefixes by injecting the
+	// config straight into the repo's .git/config (rather than shelling out to
+	// `git config`, so this guard adds no new subprocess call site — see
+	// appendGitConfigSection and the source-resource ledger ratchet).
+	// gitHardeningArgs' -c overrides beat file config at every level
+	// (system/global/repo), so canonical output despite this proves the same
+	// immunity against an ambient ~/.gitconfig.
+	appendGitConfigSection(t, dir, "[diff]\n"+
+		"\tnoprefix = true\n"+
+		"\trelative = true\n"+
+		"\tsrcPrefix = \n"+
+		"\tdstPrefix = \n")
+
+	writeTestFile(t, dir, "src/run.ts", "new session\n")   // tracked modification
+	writeTestFile(t, dir, "docs/plan.md", "plan output\n") // untracked, reviewable
+
+	p := New(Deps{Resolver: mapResolver{"alpha": dir}})
+	rec := postRunDiff(t, p, "/api/city/alpha/runs/gc-run-1/diff",
+		`{"executionPath":{"kind":"known","path":`+jsonString(dir)+`}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d (body %s), want 200", rec.Code, rec.Body.String())
+	}
+	var got runDiffResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+
+	// Tracked modification keeps canonical a//b/ prefixes despite the repo's
+	// prefix-stripping config.
+	if !strings.Contains(got.Patch, "diff --git a/src/run.ts b/src/run.ts") ||
+		!strings.Contains(got.Patch, "--- a/src/run.ts") ||
+		!strings.Contains(got.Patch, "+++ b/src/run.ts") ||
+		!strings.Contains(got.Patch, "+new session") {
+		t.Errorf("tracked patch lost canonical a//b/ prefixes under ambient diff config:\n%s", got.Patch)
+	}
+	// Synthesized untracked new-file block keeps canonical prefixes too (/dev/null
+	// stays literal on the deleted side).
+	if !strings.Contains(got.Patch, "diff --git a/docs/plan.md b/docs/plan.md") ||
+		!strings.Contains(got.Patch, "new file mode") ||
+		!strings.Contains(got.Patch, "+++ b/docs/plan.md") ||
+		!strings.Contains(got.Patch, "+plan output") {
+		t.Errorf("untracked new-file patch lost canonical a//b/ prefixes under ambient diff config:\n%s", got.Patch)
 	}
 }
 
