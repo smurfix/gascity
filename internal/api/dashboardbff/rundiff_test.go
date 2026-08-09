@@ -229,6 +229,66 @@ func TestRunDiffIncludesUntrackedNewFiles(t *testing.T) {
 	}
 }
 
+// TestRunDiffImmuneToAmbientDiffDisplayConfig is the portable regression
+// guard for the prefix-strip failure: even when the probed repo (or a
+// developer's ~/.gitconfig) opts into prefix-less diffs via diff.noprefix /
+// diff.relative / empty diff.srcPrefix|dstPrefix, the run-diff endpoint MUST
+// still serve the canonical `diff --git a/<path> b/<path>` wire shape the SPA
+// parses and the control-plane block filter splits on. The fix lives in
+// gitHardeningArgs; this test pins it so the guard does not depend on the
+// runner happening to carry ambient global config.
+func TestRunDiffImmuneToAmbientDiffDisplayConfig(t *testing.T) {
+	dir := t.TempDir()
+	gitRepoWithTrackedFile(t, dir)
+	// Mimic a developer dotfile that strips diff path prefixes. These are
+	// repo-local here, but gitHardeningArgs' -c overrides beat file config at
+	// every level (system/global/repo), so canonical output despite them proves
+	// the same immunity against an ambient ~/.gitconfig.
+	cfg := func(key, val string) {
+		t.Helper()
+		cmd := exec.Command("git", "config", key, val)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git config %s %s: %v: %s", key, val, err, out)
+		}
+	}
+	cfg("diff.noprefix", "true")
+	cfg("diff.relative", "true")
+	cfg("diff.srcPrefix", "")
+	cfg("diff.dstPrefix", "")
+
+	writeTestFile(t, dir, "src/run.ts", "new session\n")   // tracked modification
+	writeTestFile(t, dir, "docs/plan.md", "plan output\n") // untracked, reviewable
+
+	p := New(Deps{Resolver: mapResolver{"alpha": dir}})
+	rec := postRunDiff(t, p, "/api/city/alpha/runs/gc-run-1/diff",
+		`{"executionPath":{"kind":"known","path":`+jsonString(dir)+`}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d (body %s), want 200", rec.Code, rec.Body.String())
+	}
+	var got runDiffResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+
+	// Tracked modification keeps canonical a//b/ prefixes despite the repo's
+	// prefix-stripping config.
+	if !strings.Contains(got.Patch, "diff --git a/src/run.ts b/src/run.ts") ||
+		!strings.Contains(got.Patch, "--- a/src/run.ts") ||
+		!strings.Contains(got.Patch, "+++ b/src/run.ts") ||
+		!strings.Contains(got.Patch, "+new session") {
+		t.Errorf("tracked patch lost canonical a//b/ prefixes under ambient diff config:\n%s", got.Patch)
+	}
+	// Synthesized untracked new-file block keeps canonical prefixes too (/dev/null
+	// stays literal on the deleted side).
+	if !strings.Contains(got.Patch, "diff --git a/docs/plan.md b/docs/plan.md") ||
+		!strings.Contains(got.Patch, "new file mode") ||
+		!strings.Contains(got.Patch, "+++ b/docs/plan.md") ||
+		!strings.Contains(got.Patch, "+plan output") {
+		t.Errorf("untracked new-file patch lost canonical a//b/ prefixes under ambient diff config:\n%s", got.Patch)
+	}
+}
+
 // TestRunDiffReachableInReadOnlyMode is the regression guard for the major
 // behavioral finding: the run-diff POST is a pure read and must stay reachable
 // on a read-only supervisor, while CSRF still applies to it and genuine
