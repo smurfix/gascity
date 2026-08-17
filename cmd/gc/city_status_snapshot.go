@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -491,6 +492,30 @@ func diagnosticPtr(diagnostic beads.BeadsDiagnostic) *beads.BeadsDiagnostic {
 	return &diagnostic
 }
 
+// statusNameColumnWidth is the historical fixed pad for the name column in gc
+// status text output (agents, named sessions, rigs, conditional-writes store
+// verdicts). statusNameColumnGutter is the minimum number of spaces that must
+// separate a name from the token that follows it.
+const (
+	statusNameColumnWidth  = 24
+	statusNameColumnGutter = 2
+)
+
+// padStatusName left-aligns name in a width-wide column but always leaves at
+// least statusNameColumnGutter spaces before the next token. A plain "%-24s"
+// has no enforced minimum gutter, so a name at or past the pad width runs
+// straight into whatever follows it
+// ("src/core.control-dispatcherstopped", "...dispatchercapable"). Names
+// short enough to keep the gutter pad exactly as "%-*s" did, measured in
+// runes to match fmt's width semantics.
+func padStatusName(name string, width int) string {
+	n := utf8.RuneCountInString(name)
+	if n+statusNameColumnGutter > width {
+		return name + strings.Repeat(" ", statusNameColumnGutter)
+	}
+	return name + strings.Repeat(" ", width-n)
+}
+
 func renderCityStatusText(snapshot cityStatusSnapshot, dops drainOps, stdout io.Writer) {
 	fmt.Fprintf(stdout, "%s  %s\n", snapshot.CityName, snapshot.CityPath)                //nolint:errcheck // best-effort stdout
 	fmt.Fprintf(stdout, "  Controller: %s\n", controllerStatusLine(snapshot.Controller)) //nolint:errcheck // best-effort stdout
@@ -512,13 +537,13 @@ func renderCityStatusText(snapshot cityStatusSnapshot, dops drainOps, stdout io.
 		fmt.Fprintln(stdout, "Agents:")
 		for _, row := range snapshot.Agents {
 			if row.ScaleLabel != "" {
-				fmt.Fprintf(stdout, "  %-24s%s\n", row.GroupName, row.ScaleLabel) //nolint:errcheck // best-effort stdout
+				fmt.Fprintf(stdout, "  %s%s\n", padStatusName(row.GroupName, statusNameColumnWidth), row.ScaleLabel) //nolint:errcheck // best-effort stdout
 			}
 			status := agentStatusLineWithPartial(row.Agent.Running, dops, row.SessionName, row.Agent.Suspended, snapshot.Partial)
 			if row.Expanded {
-				fmt.Fprintf(stdout, "    %-22s%s\n", row.Agent.QualifiedName, status) //nolint:errcheck // best-effort stdout
+				fmt.Fprintf(stdout, "    %s%s\n", padStatusName(row.Agent.QualifiedName, statusNameColumnWidth-2), status) //nolint:errcheck // best-effort stdout
 			} else {
-				fmt.Fprintf(stdout, "  %-24s%s\n", row.Agent.QualifiedName, status) //nolint:errcheck // best-effort stdout
+				fmt.Fprintf(stdout, "  %s%s\n", padStatusName(row.Agent.QualifiedName, statusNameColumnWidth), status) //nolint:errcheck // best-effort stdout
 			}
 		}
 		fmt.Fprintln(stdout)                                                                                        //nolint:errcheck // best-effort stdout
@@ -529,7 +554,7 @@ func renderCityStatusText(snapshot cityStatusSnapshot, dops drainOps, stdout io.
 		fmt.Fprintln(stdout) //nolint:errcheck // best-effort stdout
 		fmt.Fprintln(stdout, "Named sessions:")
 		for _, named := range snapshot.NamedSessions {
-			fmt.Fprintf(stdout, "  %-24s%s (%s)\n", named.Identity, named.Status, named.Mode) //nolint:errcheck // best-effort stdout
+			fmt.Fprintf(stdout, "  %s%s (%s)\n", padStatusName(named.Identity, statusNameColumnWidth), named.Status, named.Mode) //nolint:errcheck // best-effort stdout
 		}
 	}
 
@@ -541,7 +566,7 @@ func renderCityStatusText(snapshot cityStatusSnapshot, dops drainOps, stdout io.
 			if r.Suspended {
 				annotation = "  (suspended)"
 			}
-			fmt.Fprintf(stdout, "  %-24s%s%s\n", r.Name, r.Path, annotation) //nolint:errcheck // best-effort stdout
+			fmt.Fprintf(stdout, "  %s%s%s\n", padStatusName(r.Name, statusNameColumnWidth), r.Path, annotation) //nolint:errcheck // best-effort stdout
 		}
 	}
 
@@ -560,10 +585,10 @@ func renderConditionalWritesBlock(stdout io.Writer, cw *api.StatusConditionalWri
 	fmt.Fprintf(stdout, "Conditional writes: %s (origin=%s, effective=%s)\n", cw.Mode, cw.Origin, cw.Effective) //nolint:errcheck // best-effort stdout
 	for _, v := range cw.Stores {
 		if v.Capable {
-			fmt.Fprintf(stdout, "  %-24s%-8scapable\n", v.StoreID, v.Kind) //nolint:errcheck // best-effort stdout
+			fmt.Fprintf(stdout, "  %s%-8scapable\n", padStatusName(v.StoreID, statusNameColumnWidth), v.Kind) //nolint:errcheck // best-effort stdout
 			continue
 		}
-		fmt.Fprintf(stdout, "  %-24s%-8sINCAPABLE (probe=%s latch=%s): %s\n", v.StoreID, v.Kind, v.Probe, v.Latch, v.Reason) //nolint:errcheck // best-effort stdout
+		fmt.Fprintf(stdout, "  %s%-8sINCAPABLE (probe=%s latch=%s): %s\n", padStatusName(v.StoreID, statusNameColumnWidth), v.Kind, v.Probe, v.Latch, v.Reason) //nolint:errcheck // best-effort stdout
 	}
 	for _, n := range cw.Notices {
 		fmt.Fprintf(stdout, "  ! %s\n", n.Message) //nolint:errcheck // best-effort stdout
