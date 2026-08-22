@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -104,7 +105,11 @@ func gzipAndArchive(source, dest string, stderr io.Writer) error {
 func reapOrphanedRotatingFiles(dir string, stderr io.Writer) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if os.IsNotExist(err) || errors.Is(err, os.ErrPermission) {
+			// Nothing to reap: the dir is gone or unreadable. An unreadable
+			// events dir (e.g. a stale mode-0700 .gc left by another operator)
+			// yields no orphans and the recorder open that follows falls back
+			// to Discard, so don't spam stderr on every open.
 			return nil
 		}
 		return fmt.Errorf("listing %q: %w", dir, err)

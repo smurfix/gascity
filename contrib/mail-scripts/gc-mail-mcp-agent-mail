@@ -63,7 +63,9 @@ _init_config() {
   MCP_TOKEN="${GC_MCP_MAIL_TOKEN:-}"
   PROJECT="${GC_MCP_MAIL_PROJECT:-$(pwd)}"
   PROJECT_HASH="$(printf '%s' "$PROJECT" | md5sum | cut -d' ' -f1)"
-  CACHE_DIR="/tmp/gc-mcp-mail-cache/${PROJECT_HASH}"
+  # Per-UID so different OS users on a shared host never collide on (or brick
+  # each other via) a single /tmp subdir; same-user pods still share the cache.
+  CACHE_DIR="/tmp/gc-mcp-mail-cache-$(id -u)/${PROJECT_HASH}"
   if [ -n "${GC_CITY:-}" ]; then
     NAME_MAP_DIR="${GC_CITY}/.gc/mail-cache/${PROJECT_HASH}/name-map"
     AGENT_TOKEN_DIR="${GC_CITY}/.gc/mail-cache/${PROJECT_HASH}/agent-token"

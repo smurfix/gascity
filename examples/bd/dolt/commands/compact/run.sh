@@ -398,7 +398,10 @@ if compact_dolt_host_is_local "$lock_host"; then
   lock_host="127.0.0.1"
 fi
 lock_key=$(printf '%s-%s' "$lock_host" "$GC_DOLT_PORT" | tr -c 'A-Za-z0-9_.-' '-')
-lock_root="/tmp/gc-dolt-compact"
+# Scope the lock root per-UID so different OS users on a shared host never
+# collide on (or brick each other via) a single mode-0700 /tmp subdir; each
+# operator's compactions still serialize against each other via lock_key.
+lock_root="/tmp/gc-dolt-compact-$(id -u)"
 old_umask=$(umask)
 umask 077
 mkdir -p "$lock_root" || {

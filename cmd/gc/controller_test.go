@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -229,8 +230,9 @@ func TestControllerSocketFallbackUsesShortPathForLongCityPath(t *testing.T) {
 	if fallback == legacy {
 		t.Fatalf("controllerSocketPath(%q) = %q, want fallback path", cityPath, fallback)
 	}
-	if !strings.HasPrefix(fallback, filepath.Join("/tmp", "gascity-controller")+string(filepath.Separator)) {
-		t.Fatalf("controllerSocketPath(%q) = %q, want /tmp/gascity-controller fallback", cityPath, fallback)
+	wantFallbackPrefix := filepath.Join("/tmp", fmt.Sprintf("gascity-controller-%d", os.Getuid())) + string(filepath.Separator)
+	if !strings.HasPrefix(fallback, wantFallbackPrefix) {
+		t.Fatalf("controllerSocketPath(%q) = %q, want /tmp/gascity-controller-<uid> fallback", cityPath, fallback)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

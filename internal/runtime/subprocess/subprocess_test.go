@@ -940,6 +940,10 @@ func TestStopBySocket_ReturnsErrorWhenSocketRejectsStop(t *testing.T) {
 }
 
 func TestStopBySocket_PreservesCanonicalErrorWhenLegacyPathIsTooLong(t *testing.T) {
+	// Isolate os.TempDir() (which the fallback socket dir is rooted under) to a
+	// fresh per-test dir so a stale mode-0755 /tmp(or /var/tmp)/gascity-subprocess
+	// left by another operator can't make the legacy fallback mkdir fail.
+	t.Setenv("TMPDIR", t.TempDir())
 	longDir := filepath.Join(t.TempDir(), strings.Repeat("p", 120))
 	p := NewProviderWithDir(longDir)
 	const name = "reject-stop"

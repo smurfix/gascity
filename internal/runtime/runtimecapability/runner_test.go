@@ -58,7 +58,15 @@ func writeRef(t *testing.T, cfg refConfig) string {
 for tprog in gc git; do printf '#!/bin/sh\necho "%s version (ref)\n"' "$tprog" > "$D/bin/$tprog"; chmod +x "$D/bin/$tprog"; done
 printf '#!/bin/sh\nif [ "$1" = ready ]; then [ -n "$GC_BEADS_API" ] || exit 1; command -v curl >/dev/null 2>&1 && exec curl -fsS -o /dev/null "$GC_BEADS_API/v0/beads/ready"; exec wget -q -O /dev/null "$GC_BEADS_API/v0/beads/ready"; fi\necho "bd version (ref)"\n' > "$D/bin/bd"; chmod +x "$D/bin/bd"`
 	if !cfg.installTooling {
-		install = `mkdir -p "$D/bin"` // no gc/bd/git installed
+		// Negative-gating mutant: ship a BROKEN gc so probeTooling (which checks
+		// gc first) fails host-independently. Leaving $D/bin empty relied on gc/bd/git
+		// being absent from the host PATH, which breaks on hosts that install gc/bd
+		// system-wide (e.g. /usr/bin/gc). A failing gc stub makes the mutant express
+		// "declared env.tooling but shipped a non-working toolchain" regardless of
+		// host state, and because probeTooling returns on the first failing tool it
+		// never reaches bd — so probeLedger (bd ready) is unaffected and the mutant
+		// still breaks exactly one capability.
+		install = `mkdir -p "$D/bin"; printf '#!/bin/sh\nexit 1\n' > "$D/bin/gc"; chmod +x "$D/bin/gc"`
 	}
 	inject := `printf 'export GC_SESSION=%s\n' "$sess" > "$D/env"`
 	if !cfg.injectIdentity {

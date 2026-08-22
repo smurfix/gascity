@@ -196,10 +196,17 @@ func scanCodecCensusAt(root string, scanDirs []string, edgeFiles map[string]bool
 		abs := filepath.Join(root, filepath.FromSlash(dir))
 		walkErr := filepath.WalkDir(abs, func(path string, d fs.DirEntry, e error) error {
 			if e != nil {
+				// Skip directory subtrees we cannot read (e.g. a stale
+				// mode-0700 .gc left in the repo by another operator) instead
+				// of aborting the whole census. A read/stat error on the scan
+				// root itself (d == nil) still aborts.
+				if d != nil && d.IsDir() {
+					return filepath.SkipDir
+				}
 				return e
 			}
 			if d.IsDir() {
-				if name := d.Name(); name == "testdata" || name == "node_modules" {
+				if name := d.Name(); name == "testdata" || name == "node_modules" || name == ".gc" || name == ".beads" || name == ".git" {
 					return filepath.SkipDir
 				}
 				return nil

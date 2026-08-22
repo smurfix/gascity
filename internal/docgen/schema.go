@@ -4,8 +4,14 @@ package docgen
 
 import (
 	"fmt"
+	"go/ast"
+	"go/doc"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"os"
 	"os/exec"
+	gopath "path"
 	"path/filepath"
 	"strings"
 
@@ -71,17 +77,35 @@ func gitTrackedTopLevelDirs(root string) (map[string]bool, bool) {
 // It also bounds the walk to directories git actually tracks at root (see
 // ga-vfurlv): stray untracked directories accumulating at the module root —
 // leaked worktree-stage dirs, abandoned PR-checkout dirs, and the like — are
-// each a full nested checkout that AddGoComments would otherwise recursively
-// go/parser.ParseDir in its entirety, multiplying the walk cost by however
+// each a full nested checkout that the recursive go/parser.ParseDir would
+// otherwise walk in its entirety, multiplying the walk cost by however
 // many have piled up. When root is not a git repository (or the tracked-dir
 // lookup otherwise fails), this filter is skipped and every non-hidden
 // top-level directory is walked, matching the prior behavior.
+//
+// The walk itself skips hidden and unreadable subtrees instead of aborting:
+//
+// The library's AddGoComments recurses via filepath.Walk and propagates any
+// walk error. A stale mode-0700 .gc/ left inside a package dir (e.g.
+// cmd/gc/.gc from a prior operator's run) makes os.ReadDir fail with EACCES,
+// which propagates up and fails schema generation for everyone else on a
+// shared host. The earlier top-level-only filter excluded .gc at the module
+// root but not nested .gc dirs, so this drives go/parser itself with
+// filepath.WalkDir, skipping any directory whose name begins with "." (thus
+// .gc, .beads, .git) plus node_modules/testdata, and treating an unreadable
+// directory as a skipped subtree rather than a fatal error. Only git-tracked
+// top-level directories are descended into, matching the prior behavior.
 func addGoCommentsFiltered(r *jsonschema.Reflector, module, root string) error {
+	if r.CommentMap == nil {
+		r.CommentMap = make(map[string]string)
+	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", root, err)
 	}
 	tracked, filterByGit := gitTrackedTopLevelDirs(root)
+	fset := token.NewFileSet()
+	dict := make(map[string][]*ast.Package)
 	for _, entry := range entries {
 		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
 			continue
@@ -89,8 +113,76 @@ func addGoCommentsFiltered(r *jsonschema.Reflector, module, root string) error {
 		if filterByGit && !tracked[entry.Name()] {
 			continue
 		}
-		if err := r.AddGoComments(module, entry.Name()); err != nil {
-			return fmt.Errorf("extracting Go comments from %s: %w", entry.Name(), err)
+		walkErr := filepath.WalkDir(entry.Name(), func(path string, d fs.DirEntry, e error) error {
+			if e != nil {
+				// Skip directory subtrees we cannot read (e.g. a stale
+				// mode-0700 .gc left by another operator) instead of
+				// aborting schema generation. A read/stat error on the
+				// scan root itself (d == nil) still aborts.
+				if d != nil && d.IsDir() {
+					return filepath.SkipDir
+				}
+				return e
+			}
+			if !d.IsDir() {
+				return nil
+			}
+			if name := d.Name(); strings.HasPrefix(name, ".") || name == "node_modules" || name == "testdata" {
+				return filepath.SkipDir
+			}
+			pkgs, perr := parser.ParseDir(fset, path, nil, parser.ParseComments)
+			if perr != nil {
+				return perr
+			}
+			for _, v := range pkgs {
+				k := gopath.Join(module, path)
+				dict[k] = append(dict[k], v)
+			}
+			return nil
+		})
+		if walkErr != nil {
+			return fmt.Errorf("extracting Go comments from %s: %w", entry.Name(), walkErr)
+		}
+	}
+	// Populate the comment map, mirroring the library's per-package Inspect.
+	// fullObjectText is always false here, matching the prior no-option
+	// AddGoComments calls, so descriptions are always go/doc.Synopsis'd.
+	for pkg, p := range dict {
+		for _, f := range p {
+			gtxt := ""
+			typ := ""
+			ast.Inspect(f, func(n ast.Node) bool {
+				switch x := n.(type) {
+				case *ast.TypeSpec:
+					typ = x.Name.String()
+					if !ast.IsExported(typ) {
+						typ = ""
+					} else {
+						txt := x.Doc.Text()
+						if txt == "" && gtxt != "" {
+							txt = gtxt
+							gtxt = ""
+						}
+						txt = doc.Synopsis(txt)
+						r.CommentMap[fmt.Sprintf("%s.%s", pkg, typ)] = strings.TrimSpace(txt)
+					}
+				case *ast.Field:
+					txt := x.Doc.Text()
+					if txt == "" {
+						txt = x.Comment.Text()
+					}
+					if typ != "" && txt != "" {
+						for _, n := range x.Names {
+							if ast.IsExported(n.String()) {
+								r.CommentMap[fmt.Sprintf("%s.%s.%s", pkg, typ, n)] = strings.TrimSpace(txt)
+							}
+						}
+					}
+				case *ast.GenDecl:
+					gtxt = x.Doc.Text()
+				}
+				return true
+			})
 		}
 	}
 	return nil

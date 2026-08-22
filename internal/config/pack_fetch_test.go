@@ -127,7 +127,10 @@ func mustGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	// Prepend -c core.hooksPath= to disable hooks inherited from the
 	// parent project config (core.hooksPath leaks via local git config).
-	fullArgs := append([]string{"-c", "core.hooksPath="}, args...)
+	// Override push.default so a bare `git push` (no refspec) works regardless of
+	// the runner's global git config (e.g. push.default=nothing would make it
+	// refuse to push and abort these tests).
+	fullArgs := append([]string{"-c", "core.hooksPath=", "-c", "push.default=current"}, args...)
 	cmd := exec.Command("git", fullArgs...)
 	if dir != "" {
 		cmd.Dir = dir

@@ -659,7 +659,7 @@ func controllerSocketPath(cityPath string) string {
 		return canonicalLegacy
 	}
 	sum := sha256.Sum256([]byte(canonicalCityPath))
-	return filepath.Join("/tmp", "gascity-controller", fmt.Sprintf("%x.sock", sum[:16]))
+	return filepath.Join("/tmp", fmt.Sprintf("gascity-controller-%d", os.Getuid()), fmt.Sprintf("%x.sock", sum[:16]))
 }
 
 func controllerAlive(cityPath string) int {

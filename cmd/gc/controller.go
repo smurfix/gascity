@@ -90,6 +90,12 @@ type sessionCircuitResetReply struct {
 // It uses the canonical .gc/controller.sock location for short city paths,
 // but falls back to a deterministic short temp-path when that pathname is too
 // close to the platform Unix-socket length limit.
+//
+// The fallback dir is scoped per-UID (/tmp/gascity-controller-<uid>) so that
+// different OS users on a shared host never collide on (or brick each other
+// via) a single mode-0700 /tmp subdir. The base stays the hardcoded /tmp
+// (not os.TempDir()) so a controller and its clients compute the same path
+// regardless of per-process TMPDIR env.
 func controllerSocketPath(cityPath string) string {
 	canonicalCityPath := normalizePathForCompare(cityPath)
 	canonicalLegacy := filepath.Join(canonicalCityPath, ".gc", "controller.sock")
@@ -97,7 +103,7 @@ func controllerSocketPath(cityPath string) string {
 		return canonicalLegacy
 	}
 	sum := sha256.Sum256([]byte(canonicalCityPath))
-	return filepath.Join("/tmp", "gascity-controller", fmt.Sprintf("%x.sock", sum[:16]))
+	return filepath.Join("/tmp", fmt.Sprintf("gascity-controller-%d", os.Getuid()), fmt.Sprintf("%x.sock", sum[:16]))
 }
 
 // acquireControllerLock takes an exclusive flock on .gc/controller.lock.

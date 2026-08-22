@@ -332,7 +332,7 @@ func (r *execRunner) execRunGit(ctx context.Context, cwd, view string, allowedRo
 	case "status":
 		args = runGitArgsWithPaths("status", "--porcelain=v1", "--untracked-files=all")
 	case "diff-head":
-		args = runGitArgsWithPaths("diff", "--no-ext-diff", "--no-color", "HEAD")
+		args = runGitArgsWithPaths("diff", "--no-ext-diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "HEAD")
 		outCap = maxRunDiffBytes
 	case "name-status-head":
 		args = runGitArgsWithPaths("diff", "--name-status", "--no-ext-diff", "--no-color", "HEAD")
@@ -351,7 +351,7 @@ func (r *execRunner) execRunGitDiffFrom(ctx context.Context, cwd, baseRevision s
 	if !isValidRunCwd(cwd, allowedRoots) || !baseRevisionRE.MatchString(baseRevision) {
 		return nil, validationErr("invalid run git diff args")
 	}
-	diffArgs := append([]string{"diff", "--no-ext-diff", "--no-color", baseRevision}, runReviewablePaths...)
+	diffArgs := append([]string{"diff", "--no-ext-diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", baseRevision}, runReviewablePaths...)
 	return r.run(ctx, "git", gitArgs(cwd, diffArgs...), runGitTimeout, maxRunDiffBytes)
 }
 
@@ -389,7 +389,7 @@ func (r *execRunner) execRunGitNewFileDiff(ctx context.Context, cwd, relPath str
 	if !isValidRunCwd(cwd, allowedRoots) || !isValidUntrackedRelPath(relPath) {
 		return nil, validationErr("invalid run git new-file diff args")
 	}
-	args := []string{"diff", "--no-ext-diff", "--no-color", "--no-index", "--", "/dev/null", relPath}
+	args := []string{"diff", "--no-ext-diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--no-index", "--", "/dev/null", relPath}
 	return r.run(ctx, "git", gitArgs(cwd, args...), runGitTimeout, maxRunDiffBytes)
 }
 

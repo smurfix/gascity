@@ -108,6 +108,14 @@ func runtimeMCPServersSnapshotPath(cityPath, sessionID string) string {
 	if cityPath == "" || sessionID == "" {
 		return ""
 	}
+	// The snapshot is a controller-local runtime cache anchored under the
+	// city's absolute .gc/ root. Relative city paths (which arise only on the
+	// test-compat reconcileSessionBeads wrapper that threads "" and would
+	// otherwise resolve to the repository's own .gc/) are refused so the
+	// cache is never written to an ambiguous, cwd-relative location.
+	if !filepath.IsAbs(cityPath) {
+		return ""
+	}
 	return citylayout.RuntimePath(cityPath, "session-mcp", sessionID+".json")
 }
 

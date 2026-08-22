@@ -171,5 +171,5 @@ func WakeSocketPath(cityPath string) string {
 	}
 	canonical = filepath.Clean(canonical)
 	sum := sha256.Sum256([]byte(canonical))
-	return filepath.Join("/tmp", "gascity-nudge", fmt.Sprintf("%x.sock", sum[:16]))
+	return filepath.Join("/tmp", fmt.Sprintf("gascity-nudge-%d", os.Getuid()), fmt.Sprintf("%x.sock", sum[:16]))
 }

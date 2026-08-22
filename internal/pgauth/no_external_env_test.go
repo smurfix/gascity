@@ -34,6 +34,14 @@ func TestNoDirectPostgresEnvReadsOutsidePgauth(t *testing.T) {
 	var violations []string
 	walkErr := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
+			// Skip directory subtrees we cannot read (e.g. a stale mode-0700
+			// .gc left in the repo by another operator) instead of aborting
+			// the whole scan. filepath.Walk on go1.26+ reads a directory
+			// before invoking walkFn, so the name-based skip below is never
+			// reached for an unreadable dir; handle it here.
+			if info != nil && info.IsDir() {
+				return filepath.SkipDir
+			}
 			return err
 		}
 		if info.IsDir() {
