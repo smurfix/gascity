@@ -2627,7 +2627,15 @@ ensure_beads_dir_permissions() {
     local dir="$1"
     local beads_dir="$dir/.beads"
     mkdir -p "$beads_dir" || die "failed to create $beads_dir"
-    chmod 700 "$beads_dir" || die "failed to set $beads_dir permissions to 700"
+    # Match the Go side (cmd/gc/beads_dir.go): chmod is best-effort. Some
+    # deployments expose .beads via a symlink to a directory owned by another
+    # user (e.g. a shared mount), where the gc runtime has group rwx but is
+    # neither owner nor root — chmod then returns EPERM even though the
+    # directory is perfectly usable. Warn and continue rather than aborting
+    # the whole init.
+    if ! chmod 700 "$beads_dir" 2>/dev/null; then
+        echo "warning: could not chmod $beads_dir to 700 (continuing with existing permissions)" >&2
+    fi
 }
 
 normalize_scope_after_init() {
