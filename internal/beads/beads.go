@@ -162,12 +162,18 @@ type ConditionalAssignmentReleaser interface {
 // table against every implementing store, including real bd under the
 // integration build tag):
 //
-//   - Every bead carries an opaque int64 revision. Callers may test it only for
-//     equality; arithmetic, ordering across beads, and gap inference are all
-//     undefined.
-//   - Every USER-VISIBLE mutation of this bead bumps the revision: field
-//     updates, label add/remove, metadata writes (any key), assign, close,
-//     reopen, delete. Reads never bump.
+//   - Every mutated bead carries a nonzero opaque int64 revision. Callers may
+//     test it only for equality; arithmetic, ordering across beads, and gap
+//     inference are undefined. A token is never intentionally reused during one
+//     bead's observed lifetime. A never-mutated bead may read back as zero on a
+//     counter-backed store, so zero means "no usable token", not "revisions
+//     unsupported".
+//   - Every successful mutation of revision-guarded whole-row content —
+//     conditional or unconditional — mints a fresh nonzero revision. This
+//     covers row-backed Update fields, metadata writes, Close, and Reopen;
+//     reads never change it.
+//     Separate label/parent persistence and derived or heartbeat fields are
+//     outside this guarantee.
 //   - Denormalized/derived projection columns are OUTSIDE this guarantee. bd
 //     maintains a denormalized is_blocked column on the issue row that other
 //     beads' dependency/close/route writes recompute (the same reason bd pins
@@ -175,8 +181,9 @@ type ConditionalAssignmentReleaser interface {
 //     bumps the revision is backend-dependent and callers must not rely on
 //     either answer. This is why every consumer treats PreconditionFailedError
 //     as a re-read trigger, never as a conclusion about what changed.
-//   - A bead's revision is monotonically increasing for the lifetime of the bead
-//     and is never reused.
+//   - The immediately prior token is stale after a whole-row mutation and is
+//     rejected; concurrent writes with the same observed revision have exactly
+//     one winner. Backends may generate either counters or random tokens.
 //
 // GRANULARITY CONTRACT: consumers may assume NEITHER value-level nor
 // revision-level conflict semantics. Backends differ — sqlite and the native
@@ -186,8 +193,13 @@ type ConditionalAssignmentReleaser interface {
 // the value-CAS RESULT either way, but must not build timing or interference
 // assumptions on top of it.
 type ConditionalWriter interface {
-	// UpdateIfMatch applies opts only if the bead's revision equals
-	// expectedRevision; otherwise it returns *PreconditionFailedError.
+	// UpdateIfMatch applies row-backed opts only if the bead's revision equals
+	// expectedRevision; otherwise it returns *PreconditionFailedError. A store
+	// that persists ParentID, Labels, or RemoveLabels through separate writes
+	// cannot fold them into the guarded update and rejects them with
+	// *ConditionalUpdateFieldUnsupportedError; bd-backed and Dolt-backed stores
+	// do. Callers must therefore handle that error rather than assume the
+	// fields applied.
 	UpdateIfMatch(id string, expectedRevision int64, opts UpdateOpts) error
 	// CloseIfMatch closes the bead only if its revision equals expectedRevision;
 	// otherwise it returns *PreconditionFailedError.
@@ -205,12 +217,77 @@ type ConditionalWriter interface {
 	CompareAndSetMetadataKey(id, key, expected, next string) (bool, error)
 }
 
+// AtomicConditionalCloser closes a bead and merges metadata only when the
+// bead's revision still equals expectedRevision. Implementations commit the
+// metadata and close together, or neither change persists.
+//
+// This is deliberately narrower than ConditionalWriter: it is needed only by
+// terminal-state writers that cannot tolerate a metadata/close split, and is
+// exposed only by stores that can prove both operations share one transaction.
+type AtomicConditionalCloser interface {
+	CloseWithMetadataIfMatch(id string, expectedRevision int64, metadata map[string]string) (Bead, error)
+}
+
+// AtomicConditionalCloserHandleProvider lets a wrapper expose the atomic
+// terminal-write capability of its resolved backing without claiming it when
+// that backing cannot provide it.
+type AtomicConditionalCloserHandleProvider interface {
+	AtomicConditionalCloserHandle() (AtomicConditionalCloser, bool)
+}
+
+// AtomicConditionalCloserFor returns the atomic terminal-write capability when
+// store implements it. Unlike ConditionalWriterFor, this is not a rollout
+// policy seam: callers must refuse when the underlying store cannot provide
+// this all-or-nothing operation.
+func AtomicConditionalCloserFor(store Store) (AtomicConditionalCloser, bool) {
+	if store == nil {
+		return nil, false
+	}
+	store = followConditionalWritesResolveTarget(store)
+	if provider, ok := store.(AtomicConditionalCloserHandleProvider); ok {
+		return provider.AtomicConditionalCloserHandle()
+	}
+	closer, ok := store.(AtomicConditionalCloser)
+	return closer, ok
+}
+
 // ErrEmptyConditionalUpdate reports an UpdateIfMatch with no fields to apply.
 // The three in-tree implementations diverged here (bd cannot express an empty
 // fenced update; the native stores validated-and-bumped), so the contract is
 // pinned as invalid input: an empty fenced update neither evaluates the fence
 // nor bumps the revision on ANY store.
 var ErrEmptyConditionalUpdate = errors.New("conditional update: empty UpdateOpts (nothing to apply)")
+
+// ConditionalUpdateFieldUnsupportedError reports an UpdateIfMatch option that
+// is not row-backed across every ConditionalWriter implementation.
+type ConditionalUpdateFieldUnsupportedError struct {
+	Field string
+}
+
+// Error reports the conditional-update field that cannot be revision-guarded.
+func (e *ConditionalUpdateFieldUnsupportedError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	return fmt.Sprintf("conditional update: %s is not supported with revision matching", e.Field)
+}
+
+// validateConditionalUpdateOpts rejects the fields bd must persist separately
+// before any store evaluates a revision fence or mutates state.
+func validateConditionalUpdateOpts(o UpdateOpts) error {
+	switch {
+	case o.ParentID != nil:
+		return &ConditionalUpdateFieldUnsupportedError{Field: "parent_id"}
+	case len(o.Labels) > 0:
+		return &ConditionalUpdateFieldUnsupportedError{Field: "labels"}
+	case len(o.RemoveLabels) > 0:
+		return &ConditionalUpdateFieldUnsupportedError{Field: "remove_labels"}
+	case isEmptyUpdateOpts(o):
+		return ErrEmptyConditionalUpdate
+	default:
+		return nil
+	}
+}
 
 // isEmptyUpdateOpts reports whether opts carries no mutation at all.
 func isEmptyUpdateOpts(o UpdateOpts) bool {
@@ -626,6 +703,38 @@ type Store interface {
 	// batch contents to be idempotent and tolerate partial writes.
 	// Returns ErrNotFound if the bead does not exist.
 	SetMetadataBatch(id string, kvs map[string]string) error
+
+	// SetLocalString sets a clone-local string value for a bead, keyed by an
+	// arbitrary string key. Unlike SetMetadata, values written here are never
+	// synced through Dolt/git and are never visible in Bead.Metadata — they
+	// live only in this store's local clone (in-memory, or a local sidecar
+	// file for on-disk stores). Use this for ephemeral, high-churn, or
+	// clone-specific data where cross-clone durability is unnecessary or
+	// actively undesirable (e.g. synced_at, last_woke_at,
+	// pending_create_claim — illustrative examples, not an exhaustive list).
+	// Setting value to "" clears the key. Writing here never touches the
+	// bead's UpdatedAt, since that field is Dolt-synced and a clone-local
+	// write must not appear as a durable change to other clones.
+	//
+	// Implementations that already hold the bead set in process (MemStore,
+	// FileStore) return ErrNotFound for an unknown id, matching SetMetadata.
+	// Implementations backed by an external process (BdStore, NativeDoltStore)
+	// do not perform that check here: doing so would require exactly the
+	// synchronous round-trip this method exists to avoid for high-churn
+	// writes. Callers must not rely on this method to validate bead
+	// existence; validate via Get first if that matters.
+	SetLocalString(id, key, value string) error
+
+	// GetLocalString returns the clone-local string value previously set by
+	// SetLocalString for the given bead and key, scoped to this store's
+	// local clone. Returns "" with a nil error if the key was never set, was
+	// cleared, or was set by a different clone — not ErrNotFound — mirroring
+	// the empty-string-means-absent convention SetLocalString uses for
+	// clearing. As with SetLocalString, only in-process implementations
+	// additionally return ErrNotFound for an unknown bead id; external-store
+	// implementations return "", nil instead. Callers must not rely on this
+	// method to validate bead existence.
+	GetLocalString(id, key string) (string, error)
 
 	// Tx executes fn inside a single logical transaction identified by
 	// commitMsg. Implementations without native transaction support may execute
