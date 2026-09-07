@@ -6024,7 +6024,12 @@ esac
 	}
 }
 
-func TestGcBeadsBdInitFailsWhenBeadsDirPermissionsCannotBeTightened(t *testing.T) {
+// TestGcBeadsBdInitContinuesWhenBeadsDirPermissionsCannotBeTightened verifies
+// the shell-side chmod is best-effort, matching the Go side
+// (cmd/gc/beads_dir.go). When chmod returns nonzero (e.g. .beads is a symlink
+// to a dir owned by another user, so the gc runtime lacks chmod rights despite
+// having group rwx), init must warn and proceed, not die.
+func TestGcBeadsBdInitContinuesWhenBeadsDirPermissionsCannotBeTightened(t *testing.T) {
 	cityPath := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(cityPath, ".gc"), 0o755); err != nil {
 		t.Fatal(err)
@@ -6073,11 +6078,11 @@ exec %q "$@"
 		"PATH="+strings.Join([]string{binDir, os.Getenv("PATH")}, string(os.PathListSeparator)),
 	)
 	out, err := cmd.CombinedOutput()
-	if err == nil {
-		t.Fatalf("gc-beads-bd init unexpectedly succeeded\n%s", out)
+	if err != nil {
+		t.Fatalf("gc-beads-bd init unexpectedly failed despite chmod being best-effort\nerr=%v\n%s", err, out)
 	}
-	if !strings.Contains(string(out), "failed to set "+filepath.Join(cityPath, ".beads")+" permissions to 700") {
-		t.Fatalf("init error = %q, want chmod failure", string(out))
+	if !strings.Contains(string(out), "could not chmod "+filepath.Join(cityPath, ".beads")+" to 700") {
+		t.Fatalf("init output = %q, want chmod-best-effort warning", string(out))
 	}
 }
 
