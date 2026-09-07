@@ -221,10 +221,25 @@ const gitPretty = "--pretty=format:%H%x09%h%x09%an%x09%aI%x09%D%x09%s"
 // gitHardeningArgs are prepended (before the subcommand) to every git
 // invocation so attacker-authored repo config in a request-influenced cwd
 // cannot drive an external-transport helper, an fsmonitor daemon, or a hook.
+//
+// The diff.display overrides pin canonical unified-diff output regardless of
+// ambient user/global config. The run-diff wire contract, diffGitHeaderRE,
+// and normalizeGitDiffPath all assume `diff --git a/<path> b/<path>` headers
+// (exactly the a/ and b/ prefixes the SPA's diff viewer renders, and that the
+// control-plane block filter splits on). Developer dotfiles routinely set
+// diff.noprefix=true (and sometimes diff.srcPrefix="") which strips those
+// prefixes; diff.relative rewrites paths relative to a sub-dir cwd. Left
+// unneutralized, such config serves prefix-less patches that the SPA cannot
+// parse and that bypass the .beads/.gc block filter. Explicit -c flags win
+// over system, global, and repo config, so this is the authoritative pin.
 var gitHardeningArgs = []string{
 	"-c", "protocol.ext.allow=never",
 	"-c", "core.fsmonitor=false",
 	"-c", "core.hooksPath=/dev/null",
+	"-c", "diff.noprefix=false",
+	"-c", "diff.relative=false",
+	"-c", "diff.srcPrefix=a/",
+	"-c", "diff.dstPrefix=b/",
 }
 
 // gitArgs assembles a hardened `git -c … -C <cwd> <args…>` argv.
