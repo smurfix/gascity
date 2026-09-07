@@ -13,10 +13,10 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	convoycore "github.com/gastownhall/gascity/internal/convoy"
+	"github.com/gastownhall/gascity/internal/mail/beadmail"
+	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/sourceworkflow"
 )
-
-const mailReadMetadataKey = "mail.read"
 
 // closeAbandonedEnv is the opt-in environment variable that enables the
 // abandoned-root closer. It DEFAULTS TO DRY-RUN: with the variable unset (or
@@ -60,6 +60,14 @@ var closeAbandonedEnforced = func() bool {
 // roughly cap-sized batches across successive sweeps so no single tick does an
 // unbounded amount of deletion work. Package var so tests can shrink it.
 var wispGCReapOrphanBatchCap = 500
+
+// wispGCReapOrphanProbeCap bounds how many rootless candidates one sweep will
+// probe for leaf-ness (Children/DepList). Unlike wispGCReapOrphanBatchCap it
+// applies in DRY-RUN TOO: the dry run performs no deletes but still pays one
+// backend read per aged rootless candidate, so without this bound the default
+// config does unbounded reads per tick against the very backlog this reaps.
+// Package var so tests can shrink it.
+var wispGCReapOrphanProbeCap = 500
 
 // wispGCClosurePurgeBatchCap bounds how many closed-root ownership closures a
 // single sweep will purge. Like wispGCReapOrphanBatchCap it caps DELETE
@@ -166,6 +174,13 @@ func (m *memoryWispGC) runGC(graphStore beads.GraphStore, mailStore beads.MailSt
 			log.Printf("wisp gc: closed %d generated spec sidecars for closed workflow roots", closedSpecs)
 		}
 
+		closedMembers, memberErr := closeGeneratedMembersForClosedRoots(store)
+		if memberErr != nil {
+			deleteErr = errors.Join(deleteErr, fmt.Errorf("closing generated members for terminal workflow roots: %w", memberErr))
+		} else if closedMembers > 0 {
+			log.Printf("wisp gc: closed %d generated members for terminal workflow roots", closedMembers)
+		}
+
 		// Close abandoned OPEN roots BEFORE the closed-root purge below so a
 		// root the sweep closes this tick can be collected by the purge in the
 		// same tick when it has already aged past m.ttl (the purge gates on
@@ -197,20 +212,44 @@ func (m *memoryWispGC) runGC(graphStore beads.GraphStore, mailStore beads.MailSt
 	}
 
 	if m.mailRetentionTTL > 0 && mailStore.Store != nil {
-		mailEntries, mailErr := readMessageWispGCEntries(mailStore.Store)
-		if mailErr == nil {
-			mailPurged, mailDeleteErr := purgeExpiredBeadRoots(mailStore.Store, mailEntries, now.Add(-m.mailRetentionTTL))
-			purged += mailPurged
-			deleteErr = errors.Join(deleteErr, mailDeleteErr)
-			if mailPurged > 0 {
-				log.Printf("wisp gc: purged %d read message wisps (retention_ttl=%s)", mailPurged, gcRetentionTTLString(m.mailRetentionTTL))
-			}
-		} else {
-			deleteErr = errors.Join(deleteErr, fmt.Errorf("listing read message wisps: %w", mailErr))
+		// The read-message retention arm is messaging-class: its candidate query
+		// and wisp-tier delete loop live inside the messaging edge (beadmail),
+		// against the messaging store — disjoint from the graph-class purge above.
+		mailPurged, mailErr := beadmail.PurgeReadMessageWisps(mailStore, now.Add(-m.mailRetentionTTL))
+		purged += mailPurged
+		if mailErr != nil {
+			deleteErr = errors.Join(deleteErr, mailErr)
+		}
+		if mailPurged > 0 {
+			log.Printf("wisp gc: purged %d read message wisps (retention_ttl=%s)", mailPurged, gcRetentionTTLString(m.mailRetentionTTL))
 		}
 	}
 
 	return purged, deleteErr
+}
+
+// closeGeneratedMembersForClosedRoots repairs terminal workflow roots whose
+// finalizer, supersession, or partial materialization left generated members
+// open. Closed roots are the authority boundary: live roots are never listed
+// and therefore never touched. Each subtree close is ordered and idempotent.
+func closeGeneratedMembersForClosedRoots(store beads.Store) (int, error) {
+	roots, err := closedWispGCEntries(store)
+	if err != nil {
+		return 0, err
+	}
+	closed := 0
+	var closeErr error
+	for _, root := range roots {
+		n, err := molecule.CloseSubtreeWithMetadata(store, root.ID, map[string]string{
+			beadmeta.OutcomeMetadataKey: beadmeta.OutcomeSkipped,
+			"close_reason":              sourceworkflow.WorkflowSkippedCloseReason,
+		})
+		closed += n
+		if err != nil {
+			closeErr = errors.Join(closeErr, fmt.Errorf("closing terminal workflow subtree %s: %w", root.ID, err))
+		}
+	}
+	return closed, closeErr
 }
 
 // wispGCRootSelector pairs a List selector with a short label used for error
@@ -286,15 +325,27 @@ func closedWispGCEntries(store beads.Store) ([]beads.Bead, error) {
 // reapOrphanedClosedWisps reaps closed wisp-tier descendants whose owning root
 // is gone or already terminal but which the root-rooted closure purge never
 // enumerates (their root is absent from, or never appears in, the closed-root
-// list). Candidates are closed wisp-tier rows carrying a gc.root_bead_id
-// pointer and older than cutoff.
+// list), plus rootless plain-task wisps that never had an owning root at all
+// (gastownhall/gascity#3780). Candidates are closed wisp-tier rows older than
+// cutoff, either carrying a gc.root_bead_id pointer or a bare type=task row.
 //
-// Safety: a descendant is reaped only when its root is provably collectible —
-// the root Get returns ErrNotFound (root gone) or the root is terminal
-// (closed/tombstone). A live/open root, or any other (unreadable) Get error,
-// causes the descendant to be SKIPPED so an in-flight workflow is never
-// stripped of its closed steps. The per-root Get decision is cached so many
-// siblings sharing one dead root cost a single Get.
+// Safety: a descendant with a root pointer is reaped only when its root is
+// provably collectible — the root Get returns ErrNotFound (root gone) or the
+// root is terminal (closed/tombstone). A live/open root, or any other
+// (unreadable) Get error, causes the descendant to be SKIPPED so an in-flight
+// workflow is never stripped of its closed steps. The per-root Get decision
+// is cached so many siblings sharing one dead root cost a single Get. A
+// rootless row needs no such check when it is a plain-task LEAF — no parent and
+// no children by either the parent_id COLUMN or a parent-child DEP ROW, since
+// ownership travels over both (collectExpiredBeadClosure walks both too) —
+// because its own closed status is then the entire collectibility fence;
+// deleteWorkflowBead removes a single bead, not a closure, so a rootless row
+// that owns a subtree stays SKIPPED rather than stranding descendants no GC
+// path could reach again, and one that is a subtree MEMBER stays SKIPPED rather
+// than being stripped from a live parent. A rootless row that is not a plain
+// task is an unrecognized shape and also stays SKIPPED. The leaf-ness probes
+// cost backend reads even in dry-run, so wispGCReapOrphanProbeCap bounds how
+// many of them one sweep performs regardless of enforcement.
 //
 // With reapOrphansEnforced() false (the dry-run default, GC_WISP_GC_REAP_ORPHANS
 // unset) the function mutates nothing: it counts the would-be reaps and logs a
@@ -322,6 +373,11 @@ func reapOrphanedClosedWisps(store beads.Store, cutoff time.Time, batchCap int) 
 
 	reaped := 0
 	attempted := 0
+	// probed bounds the rootless leaf-ness probes (Children + DepList) for the
+	// sweep. It advances in DRY-RUN TOO, unlike attempted: the dry run performs
+	// no deletes but still pays those backend reads per aged rootless candidate.
+	probed := 0
+	probeTruncated := false
 	var deleteErr error
 	for _, c := range candidates {
 		// The batch cap bounds DELETION ATTEMPTS per sweep — counting failed
@@ -335,8 +391,9 @@ func reapOrphanedClosedWisps(store beads.Store, cutoff time.Time, batchCap int) 
 		}
 
 		rootID := c.Metadata[beadmeta.RootBeadIDMetadataKey]
-		if rootID == "" {
-			// No root pointer — out of scope for orphan reaping.
+		if rootID == "" && c.Type != "task" {
+			// No root pointer and not a plain task: an unrecognized shape
+			// this reaper cannot prove safe to collect — out of scope.
 			continue
 		}
 
@@ -345,23 +402,76 @@ func reapOrphanedClosedWisps(store beads.Store, cutoff time.Time, batchCap int) 
 			continue
 		}
 
-		decision, cached := rootCollectible[rootID]
-		if !cached {
-			root, getErr := store.Get(rootID)
-			switch {
-			case errors.Is(getErr, beads.ErrNotFound):
-				decision = true // root gone
-			case getErr == nil && convoycore.IsTerminalStatus(root.Status):
-				decision = true // root terminal
-			case getErr == nil:
-				decision = false // root live/open — never reap its descendants
-			default:
-				// Any other Get error: cannot prove safe — skip without caching
-				// as collectible. Surface so the sweep records the failure.
-				decision = false
-				collectErr = errors.Join(collectErr, fmt.Errorf("resolving root %q for orphan %q: %w", rootID, c.ID, getErr))
+		var decision bool
+		if rootID == "" {
+			// A rootless plain-task wisp is collectible only when it is a
+			// LEAF. deleteWorkflowBead removes a single bead, not a closure
+			// (unlike the root-rooted purge, which deletes the whole
+			// ownership tree), so reaping a row that owns a parent-child
+			// subtree would strand descendants that neither GC path can
+			// reach again, and reaping a subtree member would strip a step
+			// from a live parent. Its own closed status is the entire
+			// collectibility fence only once both directions of ownership —
+			// column and dep row — come back empty (gastownhall/gascity#3780).
+			if strings.TrimSpace(c.ParentID) != "" {
+				continue
 			}
-			rootCollectible[rootID] = decision
+			// Every remaining rootless candidate costs backend reads whether or
+			// not this sweep enforces, so the probe budget is checked before the
+			// first of them. break, not continue: the rest of the candidate
+			// slice cannot be probed either, so walking it buys nothing.
+			if wispGCReapOrphanProbeCap > 0 && probed >= wispGCReapOrphanProbeCap {
+				probeTruncated = true
+				break
+			}
+			probed++
+			children, childErr := store.Children(c.ID, beads.IncludeClosed, beads.WithBothTiers)
+			if childErr != nil {
+				// Cannot prove safe — skip, matching the unreadable-Get
+				// posture on the rooted branch.
+				collectErr = errors.Join(collectErr, fmt.Errorf("listing children for rootless orphan %q: %w", c.ID, childErr))
+				continue
+			}
+			if len(children) > 0 {
+				continue
+			}
+			// Mirror collectExpiredBeadClosure: ownership is carried by the
+			// parent_id COLUMN or by a parent-child DEP ROW, and some step
+			// beads have only the dep row. A column-only fence would reap such
+			// a row out from under a live parent ("down": rows where this bead
+			// depends on another), or out from under its own dep-linked
+			// children ("up": rows where another bead depends on this one).
+			// Both reads sit inside the single probe budget charged above.
+			linked, linkErr := hasParentChildDepEdge(store, c.ID)
+			if linkErr != nil {
+				collectErr = errors.Join(collectErr, fmt.Errorf("listing parent-child deps for rootless orphan %q: %w", c.ID, linkErr))
+				continue
+			}
+			if linked {
+				continue
+			}
+			decision = true
+		} else {
+			cached, ok := rootCollectible[rootID]
+			if !ok {
+				root, getErr := store.Get(rootID)
+				switch {
+				case errors.Is(getErr, beads.ErrNotFound):
+					cached = true // root gone
+				case getErr == nil && convoycore.IsTerminalStatus(root.Status):
+					cached = true // root terminal
+				case getErr == nil:
+					cached = false // root live/open — never reap its descendants
+				default:
+					// Any other Get error: cannot prove safe — skip without
+					// caching as collectible. Surface so the sweep records
+					// the failure.
+					cached = false
+					collectErr = errors.Join(collectErr, fmt.Errorf("resolving root %q for orphan %q: %w", rootID, c.ID, getErr))
+				}
+				rootCollectible[rootID] = cached
+			}
+			decision = cached
 		}
 		if !decision {
 			continue
@@ -391,6 +501,10 @@ func reapOrphanedClosedWisps(store beads.Store, cutoff time.Time, batchCap int) 
 		}
 	}
 
+	if probeTruncated {
+		log.Printf("wisp gc: rootless-orphan scan stopped after %d probes (cap); the reported count is a floor, not the full eligible backlog", probed)
+	}
+
 	if !enforce {
 		// Dry-run never mutates: report would-be count via log only, return 0
 		// purged so callers don't over-count deletions that did not happen.
@@ -398,6 +512,31 @@ func reapOrphanedClosedWisps(store beads.Store, cutoff time.Time, batchCap int) 
 	}
 
 	return reaped, errors.Join(collectErr, deleteErr)
+}
+
+// hasParentChildDepEdge reports whether id sits on either end of a parent-child
+// dependency row. The parent_id column is not the only ownership link: some
+// molecule step beads are joined to their parent purely by a dep row (see
+// collectExpiredBeadClosure, which walks both). "down" deps answer "does this
+// bead have a dep-linked parent", "up" deps answer "does it have dep-linked
+// children" — either makes it a subtree member rather than a free-standing
+// leaf, so the orphan reaper must leave it to the owning root's closure purge.
+func hasParentChildDepEdge(store beads.Store, id string) (bool, error) {
+	for _, direction := range []string{"down", "up"} {
+		deps, err := store.DepList(id, direction)
+		if err != nil {
+			return false, fmt.Errorf("listing %q deps: %w", direction, err)
+		}
+		for _, dep := range deps {
+			if dep.Type != "parent-child" {
+				continue
+			}
+			if dep.IssueID != "" && dep.DependsOnID != "" {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // closeAbandonedRoots closes OPEN workflow and v1 molecule roots whose entire
@@ -543,33 +682,12 @@ func openWispGCRootCandidates(store beads.Store) ([]beads.Bead, error) {
 	return enumerateWispGCRoots(store, "open", "in_progress")
 }
 
-func readMessageWispGCEntries(store beads.Store) ([]beads.Bead, error) {
-	entries, err := store.List(beads.ListQuery{
-		Type:          "message",
-		Metadata:      map[string]string{mailReadMetadataKey: "true"},
-		IncludeClosed: true,
-		TierMode:      beads.TierWisps,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return entries, nil
-}
-
 // purgeExpiredBeadClosures purges aged closed roots, deleting each root's full
 // ownership closure. batchCap bounds how many root closures one sweep attempts
 // (see wispGCClosurePurgeBatchCap) so a first-deploy backlog of newly-collectible
 // roots drains across ticks instead of in one unbounded pass.
 func purgeExpiredBeadClosures(store beads.Store, entries []beads.Bead, cutoff time.Time, batchCap int) (int, error) {
 	return purgeExpiredBeads(store, entries, cutoff, batchCap, deleteExpiredBeadClosure)
-}
-
-// purgeExpiredBeadRoots purges aged single-row roots (the read-message mail
-// retention sweep). It is intentionally unbounded (batchCap=0): it predates the
-// wisp-GC reaper caps and its candidate set is not the first-deploy backlog the
-// closure-purge cap guards against.
-func purgeExpiredBeadRoots(store beads.Store, entries []beads.Bead, cutoff time.Time) (int, error) {
-	return purgeExpiredBeads(store, entries, cutoff, 0, deleteWorkflowBead)
 }
 
 // purgeExpiredBeads deletes each entry older than cutoff via deleteFn and
@@ -600,19 +718,19 @@ func purgeExpiredBeads(store beads.Store, entries []beads.Bead, cutoff time.Time
 }
 
 func deleteExpiredBeadClosure(store beads.Store, rootID string) error {
-	// deleteWorkflowBead removes every dependency attached to each closure
-	// member before deleting the bead. Only use the closure deleter for roots
-	// whose full ownership tree is safe to collect.
+	// The closure is deleted as one batch: a store that supports
+	// beads.BatchDeleter (the sqlite/Dolt graph store) removes the collected
+	// ownership tree with a single `bd delete … --force`, which deletes exactly
+	// those ids and lets ON DELETE CASCADE drop their edges while orphaning any
+	// external dependents; other stores fall back to per-bead deletion. Because
+	// the delete is not dependent-recursive, collectExpiredBeadClosure must (and
+	// does) gather only the ownership closure so live work outside it is never
+	// reached.
 	ids, err := collectExpiredBeadClosure(store, rootID)
 	if err != nil {
 		return err
 	}
-	for _, id := range ids {
-		if err := deleteWorkflowBead(store, id); err != nil {
-			return err
-		}
-	}
-	return nil
+	return deleteWorkflowBeadsBatch(store, ids)
 }
 
 func collectExpiredBeadClosure(store beads.Store, rootID string) ([]string, error) {

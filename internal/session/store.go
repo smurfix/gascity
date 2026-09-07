@@ -2,12 +2,15 @@ package session
 
 import (
 	"fmt"
+	"log"
+	"strings"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 )
 
-// This file extends the session-class domain wrapper (InfoStore) with the
+// This file extends the session-class domain wrapper (Store) with the
 // WRITE half of the front door per OBJECT-MODEL-FRONT-DOOR-DESIGN sec 3.1. The
 // read half (Get / List, projecting beads.Bead -> session.Info via
 // InfoFromPersistedBead) already lives in info_store.go. Together they form the
@@ -32,7 +35,7 @@ import (
 // patch are written verbatim; the cross-backend contract that an empty-string
 // metadata value reads back as empty (observationally "cleared") is pinned by
 // TestMetadataEmptyStringClearContract.
-func (s *InfoStore) ApplyPatch(id string, patch MetadataPatch) error {
+func (s *Store) ApplyPatch(id string, patch MetadataPatch) error {
 	if len(patch) == 0 {
 		return nil
 	}
@@ -44,10 +47,73 @@ func (s *InfoStore) ApplyPatch(id string, patch MetadataPatch) error {
 	return s.store.SetMetadataBatch(id, map[string]string(patch))
 }
 
+// ApplyPatchInfo persists patch for info.ID (via ApplyPatch) and returns the
+// refreshed Info as a LOCAL fold — info.ApplyPatch(patch) — never a re-Get. It
+// is the write-returns-Info chokepoint the reconciler routes its direct
+// write+fold two-steps through: a store Get per patch would blow the tick budget
+// under Dolt (~2s/bd-op; the reconciler does ~57-61 patch writes per tick), and
+// the coherent caller-held Info already carries the pre-image the fold needs, so
+// no read is required.
+//
+// An empty patch is a no-op: it returns info unchanged with no write (matching
+// ApplyPatch's len==0 short-circuit). On a persist error the INPUT info is
+// returned UNCHANGED with the error — the snapshot never advances past a write
+// the store rejected, so an error-ignoring caller stays consistent with the
+// store and an error-checking caller can bail.
+//
+// The fold is byte-identical to re-projecting the patched bead
+// (TestInfoApplyPatchMatchesReprojection is the equivalence oracle). It cannot
+// express a status close: patches never flip Info.Closed (see info_apply_patch.go),
+// so in-memory closes fold via MarkClosed instead, and the one NDI witness close
+// (finalizeDrainAckStoppedSession) is the single documented Store.Get refresh.
+// The handle-only ApplyPatch(id, patch) form remains for callers that hold no
+// coherent Info snapshot.
+func (s *Store) ApplyPatchInfo(info Info, patch MetadataPatch) (Info, error) {
+	if len(patch) == 0 {
+		return info, nil
+	}
+	if err := s.ApplyPatch(info.ID, patch); err != nil {
+		return info, err
+	}
+	return info.ApplyPatch(patch), nil
+}
+
+// UpdateMetadataInfo persists patch for info.ID via a SINGLE
+// Store.Update(id, UpdateOpts{Metadata: patch}) and folds the patch onto Info on
+// success. It is the write-returns-Info chokepoint for provenance clusters that
+// must commit ALL-OR-NOTHING across every supported backend.
+//
+// One-operation contract (why this is NOT ApplyPatchInfo): ApplyPatch routes
+// through SetMetadataBatch, which some backends decompose into one op PER KEY
+// (the exec: store issues one `bd` subprocess per map key, in nondeterministic
+// order), so a failure on the Nth key leaves an arbitrary subset of the cluster
+// committed — a mixed identity/provenance row. A single Update carries the whole
+// metadata map in one backend operation: exec: emits one JSON --set-metadata
+// subprocess, native Dolt keeps its read/merge/write transaction isolation, and
+// the caching/DoltLite stores keep their existing single-write refresh path. The
+// trigger/provenance cluster (trigger id, store ref, brain parent, pack,
+// workspace, workdir) therefore commits atomically or not at all.
+//
+// An empty patch is a no-op: it returns info unchanged with no write. On a
+// persist error the INPUT info is returned UNCHANGED with the error, so a caller
+// that logs-and-continues keeps its pre-write in-memory Info (never a partially
+// applied fold) and the durable row is left exactly as the backend left it. On
+// success the fold is info.ApplyPatch(patch) — byte-identical to re-projecting
+// the patched bead, exactly as ApplyPatchInfo folds.
+func (s *Store) UpdateMetadataInfo(info Info, patch MetadataPatch) (Info, error) {
+	if len(patch) == 0 {
+		return info, nil
+	}
+	if err := s.store.Update(info.ID, beads.UpdateOpts{Metadata: map[string]string(patch)}); err != nil {
+		return info, err
+	}
+	return info.ApplyPatch(patch), nil
+}
+
 // SetState heals a session to the given lifecycle state with a state_reason.
 // It replaces the canonical state-heal SetMetadataBatch(id, {state, state_reason})
 // in session_reconcile.go (healState / healStateWithRollback).
-func (s *InfoStore) SetState(id string, state State, reason string) error {
+func (s *Store) SetState(id string, state State, reason string) error {
 	return s.ApplyPatch(id, MetadataPatch{
 		"state":        string(state),
 		"state_reason": reason,
@@ -56,33 +122,33 @@ func (s *InfoStore) SetState(id string, state State, reason string) error {
 
 // Sleep records a non-terminal sleep/drain result via SleepPatch. It replaces
 // the max-age and idle-timeout sleep writes in session_reconciler.go.
-func (s *InfoStore) Sleep(id, reason string, now time.Time) error {
+func (s *Store) Sleep(id, reason string, now time.Time) error {
 	return s.ApplyPatch(id, SleepPatch(now, reason))
 }
 
 // BeginDrainAckStopPending moves a drain-acked session into durable
 // stop-pending state via DrainAckStopPendingPatch. Replaces markDrainAckStopPending.
-func (s *InfoStore) BeginDrainAckStopPending(id string, now time.Time) error {
+func (s *Store) BeginDrainAckStopPending(id string, now time.Time) error {
 	return s.ApplyPatch(id, DrainAckStopPendingPatch(now))
 }
 
 // RequestRestart records a controller handoff to a fresh provider conversation
 // via RestartRequestPatch. Replaces the restart-request write in session_reconciler.go.
-func (s *InfoStore) RequestRestart(id, sessionKey string, now time.Time) error {
+func (s *Store) RequestRestart(id, sessionKey string, now time.Time) error {
 	return s.ApplyPatch(id, RestartRequestPatch(sessionKey, now))
 }
 
 // ResetConfigDrift records an in-place named-session repair after core config
 // drift via ConfigDriftResetPatch. Replaces the config-drift reset writes in
 // session_reconciler.go and soft_reload.go.
-func (s *InfoStore) ResetConfigDrift(id string, next State, sessionKey string, now time.Time) error {
+func (s *Store) ResetConfigDrift(id string, next State, sessionKey string, now time.Time) error {
 	return s.ApplyPatch(id, ConfigDriftResetPatch(next, sessionKey, now))
 }
 
 // SetWaitHold sets or clears the wait-hold + sleep-intent markers. Replaces the
 // SetMetadataBatch(sessionID, {wait_hold, sleep_intent}) writes in cmd_wait.go.
 // When on is false both keys are cleared (empty-string write).
-func (s *InfoStore) SetWaitHold(id string, on bool, reason string) error {
+func (s *Store) SetWaitHold(id string, on bool, reason string) error {
 	if on {
 		return s.ApplyPatch(id, MetadataPatch{
 			"wait_hold":    reason,
@@ -100,7 +166,7 @@ func (s *InfoStore) SetWaitHold(id string, on bool, reason string) error {
 // single session-attribute key. Unlike ApplyPatch (which emits SetMetadataBatch),
 // this emits SetMetadata so the bead op is identical to the raw single-key write
 // it replaces.
-func (s *InfoStore) setMetadataValue(id, key, value string) error {
+func (s *Store) setMetadataValue(id, key, value string) error {
 	// Bare store error — callers own their diagnostic text (see ApplyPatch).
 	return s.store.SetMetadata(id, key, value)
 }
@@ -111,15 +177,69 @@ func (s *InfoStore) setMetadataValue(id, key, value string) error {
 // city-stop sleep_reason (cmd_stop.go). It emits a single SetMetadata op,
 // byte-identical to the raw write. An empty value clears the key per the
 // empty-string-clear contract.
-func (s *InfoStore) SetMarker(id, key, value string) error {
+func (s *Store) SetMarker(id, key, value string) error {
 	return s.setMetadataValue(id, key, value)
 }
 
 // RecordCurrentBead stamps the work bead a session is currently processing.
 // Replaces recordCurrentBeadIDOnWake (session_bead_cycle.go), which uses a
 // single-key SetMetadata write — so this emits SetMetadata, not a batch.
-func (s *InfoStore) RecordCurrentBead(id, beadID string) error {
+func (s *Store) RecordCurrentBead(id, beadID string) error {
 	return s.setMetadataValue(id, CurrentBeadIDKey, beadID)
+}
+
+// SetCurrentClaim stamps the work bead this session claimed for itself through
+// `gc hook --claim` (beadmeta.CurrentClaimBeadIDMetadataKey) — or clears the
+// stamp when beadID is empty. It reports whether a write was actually issued.
+//
+// It is deliberately a different key from RecordCurrentBead's: that one records
+// a controller-side assignment the reconciler made at wake time, this one
+// records a claim the session made for itself, and a shared key would let the
+// two lanes overwrite each other. Callers must clear it on every path that takes
+// the work back off the session — a stale stamp names a bead the session no
+// longer owns.
+//
+// The read is validatedBead, so the id is resolved EXACTLY (the bead store's
+// Get surfaces a prefix collision as beads.ErrIDCollision) and a non-session
+// bead is refused before any write: bd's fuzzy id resolver would otherwise let a
+// post-claim update land on a prefix-colliding session bead, which is why the
+// claim path historically refused to decorate the session bead at all
+// (cmd/gc/cmd_hook_claim.go publishHookClaimRunMap). The write targets the
+// canonical bead id the read returned, never the caller's raw identifier.
+//
+// The current value is compared first and an unchanged value writes nothing: the
+// claim path re-runs on every hook tick through its adoption branches, so an
+// unconditional write would emit one bead.updated per tick per in-progress bead.
+// It emits a single-key SetMetadata, not a batch, matching RecordCurrentBead.
+func (s *Store) SetCurrentClaim(id, beadID string) (bool, error) {
+	b, err := s.validatedBead(id)
+	if err != nil {
+		return false, err
+	}
+	beadID = strings.TrimSpace(beadID)
+	if strings.TrimSpace(b.Metadata[beadmeta.CurrentClaimBeadIDMetadataKey]) == beadID {
+		return false, nil
+	}
+	if err := s.setMetadataValue(b.ID, beadmeta.CurrentClaimBeadIDMetadataKey, beadID); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// CurrentClaimBeadID returns the id of the work bead this session most recently
+// claimed through `gc hook --claim` ("" when unset). It is the read half of
+// SetCurrentClaim and the front door for `gc hook current`.
+//
+// It shares Get's validation and error contract (both route through
+// validatedBead): a present-but-non-session bead is ErrSessionNotFound and an
+// absent id is the wrapped store not-found error, so a caller can tell "this is
+// not my session" from "nothing is claimed".
+func (s *Store) CurrentClaimBeadID(id string) (string, error) {
+	b, err := s.validatedBead(id)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(b.Metadata[beadmeta.CurrentClaimBeadIDMetadataKey]), nil
 }
 
 // CloseWithoutReason closes the session bead identified by id without stamping
@@ -127,9 +247,20 @@ func (s *InfoStore) RecordCurrentBead(id, beadID string) error {
 // call in closeBead, which stamps ClosePatch via setMetaBatch separately and
 // then closes the bead. It emits a single Close op, byte-identical to the raw
 // write.
-func (s *InfoStore) CloseWithoutReason(id string) error {
+func (s *Store) CloseWithoutReason(id string) error {
 	// Bare store error — callers own their diagnostic text (see ApplyPatch).
 	return s.store.Close(id)
+}
+
+// Backed reports whether this front door wraps a usable (non-nil) underlying
+// store. It is the typed probe for the `sessFront == nil || sessFront.Store().Store == nil`
+// guard at the controller/CLI roots: a front door constructed over a nil store
+// (the documented typed-nil pattern, where construction yields a real nil
+// *Store when the store is nil) reports false, and so does a nil receiver.
+// Callers use `if !sessFront.Backed() { return }` instead of reaching for the
+// raw embedded store to nil-check it.
+func (s *Store) Backed() bool {
+	return s != nil && s.store.Store != nil
 }
 
 // CircuitResetGeneration returns the persisted session-circuit-breaker reset
@@ -143,7 +274,7 @@ func (s *InfoStore) CloseWithoutReason(id string) error {
 // diagnostic wrapping (the error is returned bare — see ApplyPatch). It does NOT
 // validate the bead as a session bead: the raw read it replaces did not either,
 // so a non-session bead carrying the key reads back identically.
-func (s *InfoStore) CircuitResetGeneration(id string) (string, error) {
+func (s *Store) CircuitResetGeneration(id string) (string, error) {
 	b, err := s.store.Get(id)
 	if err != nil {
 		return "", err
@@ -174,7 +305,7 @@ type PersistedMarkers struct {
 // its own diagnostic wrapping (the error is returned bare — see ApplyPatch).
 // Like CircuitResetGeneration, it does NOT validate the bead as a session bead:
 // the raw reads it replaces did not either.
-func (s *InfoStore) PersistedMarkers(id string) (PersistedMarkers, error) {
+func (s *Store) PersistedMarkers(id string) (PersistedMarkers, error) {
 	b, err := s.store.Get(id)
 	if err != nil {
 		return PersistedMarkers{}, err
@@ -191,7 +322,7 @@ func (s *InfoStore) PersistedMarkers(id string) (PersistedMarkers, error) {
 // closed. It replaces the Get(id) + read .Status/.Metadata["state"] pattern at
 // the reconciler / session_beads close-path sites. Returns ErrSessionNotFound
 // when no session bead exists.
-func (s *InfoStore) GetState(id string) (state State, closed bool, err error) {
+func (s *Store) GetState(id string) (state State, closed bool, err error) {
 	info, err := s.Get(id)
 	if err != nil {
 		return "", false, err
@@ -208,7 +339,7 @@ func (s *InfoStore) GetState(id string) (state State, closed bool, err error) {
 // closed). PHASE 0: the work-reassignment side effect that closeBead performs
 // (releaseWorkFromClosedSessionBead) is intentionally NOT part of this method —
 // that is a cross-class WORK op owned by the Phase 6 work/assignment API.
-func (s *InfoStore) Close(id, stateCode string, now time.Time) (bool, error) {
+func (s *Store) Close(id, stateCode string, now time.Time) (bool, error) {
 	info, err := s.Get(id)
 	if err != nil {
 		return false, err
@@ -231,7 +362,7 @@ func (s *InfoStore) Close(id, stateCode string, now time.Time) (bool, error) {
 // the bead row after stamping archive/reopen metadata via setMetaBatch. It
 // emits a single Update op with only Status set, byte-identical to the raw
 // write.
-func (s *InfoStore) SetStatusOpen(id string) error {
+func (s *Store) SetStatusOpen(id string) error {
 	open := "open"
 	if err := s.store.Update(id, beads.UpdateOpts{Status: &open}); err != nil {
 		return err
@@ -244,7 +375,7 @@ func (s *InfoStore) SetStatusOpen(id string) error {
 // a session-labeled bead with an empty Type (left by a schema migration or a
 // partial write) is healed back to the session type. It emits a single Update
 // op with only Type set, byte-identical to the raw write.
-func (s *InfoStore) RepairType(id string) error {
+func (s *Store) RepairType(id string) error {
 	t := BeadType
 	if err := s.store.Update(id, beads.UpdateOpts{Type: &t}); err != nil {
 		return err
@@ -252,9 +383,33 @@ func (s *InfoStore) RepairType(id string) error {
 	return nil
 }
 
+// RepairTypeBestEffort re-issues the empty-type heal (RepairType) and logs a
+// failure instead of returning it, for the read paths that heal a type-lost
+// session bead as a side effect (the API/worker Get compositions and the raw
+// assignee-normalize lane). It preserves the best-effort logging the retired
+// RepairEmptyType emitted — the heal must never abort the current operation, but
+// a silent drop would hide a failing write. The log line matches RepairEmptyType.
+func (s *Store) RepairTypeBestEffort(id string) {
+	if err := s.RepairType(id); err != nil {
+		log.Printf("session %s: repairing empty bead type: %v", id, err)
+	}
+}
+
 // Store returns the embedded strongly-typed session-class bead store. It is a
 // transition-period accessor for call sites that still need raw bead access
 // while their reads/writes are migrated behind the typed methods above. New
 // code must prefer the typed methods; this exists so Phase 4/5 can land
 // incrementally without a flag-day rewrite.
-func (s *InfoStore) Store() beads.SessionStore { return s.store }
+func (s *Store) Store() beads.SessionStore { return s.store }
+
+// SetLocalString stores a clone-local session value without exposing the
+// underlying Beads store through the sessions front door.
+func (s *Store) SetLocalString(id, key, value string) error {
+	return s.store.SetLocalString(id, key, value)
+}
+
+// GetLocalString returns a clone-local session value without exposing the
+// underlying Beads store through the sessions front door.
+func (s *Store) GetLocalString(id, key string) (string, error) {
+	return s.store.GetLocalString(id, key)
+}

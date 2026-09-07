@@ -120,7 +120,7 @@ func bundledPackDirForTest(t testing.TB, packName string) string {
 	if !ok {
 		t.Fatalf("bundled %s pack is not registered", packName)
 	}
-	cachePath, err := packman.EnsureRepoInCache(source, bundledPackImportCommit())
+	cachePath, err := packman.EnsureRepoInCache("", source, bundledPackImportCommit())
 	if err != nil {
 		t.Fatalf("EnsureRepoInCache(%s): %v", packName, err)
 	}
@@ -681,7 +681,7 @@ func TestEnsureBuiltinRuntimeAssetsHydratesCacheAndShim(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RepoCachePath(%s): %v", name, err)
 		}
-		if err := builtinpacks.ValidateSyntheticRepo(cachePath, commit); err != nil {
+		if err := builtinpacks.ValidateSyntheticRepo(cachePath, builtinpacks.Repository, commit); err != nil {
 			t.Errorf("%s cache invalid after hydration: %v", name, err)
 		}
 	}
@@ -739,7 +739,7 @@ func TestEnsureBuiltinRuntimeAssetsSkipsShimForNonBdCity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RepoCachePath(core): %v", err)
 	}
-	if err := builtinpacks.ValidateSyntheticRepo(coreCache, commit); err != nil {
+	if err := builtinpacks.ValidateSyntheticRepo(coreCache, builtinpacks.Repository, commit); err != nil {
 		t.Errorf("core cache invalid after hydration: %v", err)
 	}
 }
@@ -1049,7 +1049,7 @@ func TestEnsureBuiltinRuntimeAssetsRehydratesEvictedOptionalLockedBundledCache(t
 	if err != nil {
 		t.Fatalf("RepoCachePath(gastown): %v", err)
 	}
-	if err := builtinpacks.ValidateSyntheticRepo(cachePath, commit); err != nil {
+	if err := builtinpacks.ValidateSyntheticRepo(cachePath, builtinpacks.PublicRepository, commit); err != nil {
 		t.Fatalf("gastown cache invalid after ready: %v", err)
 	}
 
@@ -1065,7 +1065,7 @@ func TestEnsureBuiltinRuntimeAssetsRehydratesEvictedOptionalLockedBundledCache(t
 		t.Fatalf("EnsureBuiltinRuntimeAssets after optional cache eviction: %v", err)
 	}
 
-	if err := builtinpacks.ValidateSyntheticRepo(cachePath, commit); err != nil {
+	if err := builtinpacks.ValidateSyntheticRepo(cachePath, builtinpacks.PublicRepository, commit); err != nil {
 		t.Fatalf("optional locked bundled cache not rehydrated after ready fast path: %v", err)
 	}
 }
@@ -1158,7 +1158,7 @@ func TestLoadCityConfigFSHydratesBuiltinRuntimeAssets(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RepoCachePath(%s): %v", name, err)
 		}
-		if err := builtinpacks.ValidateSyntheticRepo(cachePath, commit); err != nil {
+		if err := builtinpacks.ValidateSyntheticRepo(cachePath, builtinpacks.Repository, commit); err != nil {
 			t.Errorf("%s cache invalid after loadCityConfigFS: %v", name, err)
 		}
 	}
