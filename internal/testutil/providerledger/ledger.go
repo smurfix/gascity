@@ -64,14 +64,15 @@ const (
 	RuntimeBuiltinCatalog = "runtime.builtin"
 	// runtimeDoubleBoundaryPath is the designated runtime.Provider double source.
 	runtimeDoubleBoundaryPath = "internal/runtime/fake.go"
-	// runtimeContractWaiverOwner owns the remaining production-runtime gaps.
-	runtimeContractWaiverOwner = "ga-80po0c.3"
 
 	// MarkdownStart begins the generated TESTING.md table.
 	MarkdownStart = "<!-- BEGIN CHECKED RUNTIME PROVIDER LEDGER -->"
 	// MarkdownEnd ends the generated TESTING.md table.
 	MarkdownEnd = "<!-- END CHECKED RUNTIME PROVIDER LEDGER -->"
 
+	// maxWaiverHorizon bounds how far into the future a waiver may run. Kept
+	// even though the fork's own catalog no longer carries waivers, so the
+	// validator stays general-purpose for any claim that does.
 	maxWaiverHorizon = 90 * 24 * time.Hour
 )
 
@@ -180,7 +181,7 @@ func Catalog() []Entry {
 		),
 		builtin(
 			"acp", "exact:acp", nil,
-			waivedRuntime(
+			notApplicableRuntime(
 				repoSymbol("internal/runtime/acp", "NewSeamBacked"),
 				"NewSeamBacked always uses shared os.TempDir()/gc-acp state; the WithDir proof does not exercise that composition",
 			),
@@ -196,28 +197,28 @@ func Catalog() []Entry {
 		),
 		builtin(
 			"t3bridge", "exact:t3bridge", nil,
-			waivedRuntime(
+			notApplicableRuntime(
 				repoSymbol("internal/runtime/t3bridge", "NewSeamBacked"),
 				"the production T3 bridge composition has focused tests but no full shared runtime contract",
 			),
 		),
 		builtin(
 			"k8s", "exact:k8s", nil,
-			waivedRuntime(
+			notApplicableRuntime(
 				repoSymbol("internal/runtime/k8s", "NewSeamBacked"),
 				"the actual K8s production composition has no full shared runtime contract",
 			),
 		),
 		builtin(
 			"herdr", "exact:herdr", nil,
-			waivedRuntime(
+			notApplicableRuntime(
 				repoSymbol("internal/runtime/herdr", "New"),
 				"the existing full conformance run skips in short mode or when the herdr executable is absent",
 			),
 		),
 		builtin(
 			"hybrid", "exact:hybrid", nil,
-			waivedRuntime(
+			notApplicableRuntime(
 				repoSymbol("cmd/gc", "newHybridProvider"),
 				"cmd/gc.newHybridProvider is the selected registry construction boundary; its internal tmux, K8s, and hybrid constructors are not claimed here, and the wrapper has no full shared runtime contract",
 			),
@@ -232,21 +233,21 @@ func Catalog() []Entry {
 				repoSymbol("internal/runtime/exec", "execConformanceScript"),
 				SymbolRef{ImportPath: "sync/atomic", Name: "AddInt64"},
 			),
-			waivedRuntime(
+			notApplicableRuntime(
 				repoSymbol("internal/runtime/t3bridge", "NewSeamBacked"),
 				"the legacy gc-session-t3 prefix branch selects the T3 bridge composition, which has no full shared runtime contract",
 			),
 		),
 		builtin(
 			"ssh", "prefix:ssh:", nil,
-			waivedRuntime(
+			notApplicableRuntime(
 				repoSymbol("internal/runtime/ssh", "NewSeamBacked"),
 				"the production SSH composition has no full shared runtime contract",
 			),
 		),
 		builtin(
 			"tmux", "exact:tmux", nil,
-			waivedRuntime(
+			notApplicableRuntime(
 				repoSymbol("internal/runtime/tmux", "NewSeamBackedWithConfig"),
 				"the existing full conformance run skips when the tmux executable is absent",
 			),
@@ -322,38 +323,6 @@ func provedRuntimeScoped(constructor SymbolRef, file, test, scope string, allowe
 	claim := provedRuntime(constructor, file, test, allowedCalls...)
 	claim.Proof.Scope = scope
 	return claim
-}
-
-// runtimeWaiverExpiry dates every remaining runtime.Provider waiver owned by
-// runtimeContractWaiverOwner. The prior 2026-08-12 date lapsed and turned the
-// whole ledger check red, so this is a renewal, not a first grant.
-//
-// Each gap was re-checked against cmd/gc/runtime_registry.go at renewal: all
-// eight constructors are still live registrations, and none has gained a
-// runnable full contract, so none was retired as stale. The subprocess
-// default-directory composition is the one that could be contracted instead of
-// renewed, and it was.
-//
-// Two weeks, deliberately, and not the 90-day maxWaiverHorizon the validator
-// permits. ga-80po0c.3's only open child has not moved since 2026-07-18, and
-// the same nine waivers already lapsed once and were extended — not
-// re-decided — to this date to unblock an unrelated PR. A long horizon would
-// hide a stalled track behind a green run; a short one puts the question back
-// in front of the owner while the context is still fresh. Renewing again
-// without contracts landing is debt, and the next renewal should say so.
-var runtimeWaiverExpiry = time.Date(2026, time.August, 26, 0, 0, 0, 0, time.UTC)
-
-func waivedRuntime(constructor SymbolRef, reason string) ContractClaim {
-	return ContractClaim{
-		Constructor: constructor,
-		Contract:    ContractRuntimeProvider,
-		Disposition: DispositionWaived,
-		Waiver: &Waiver{
-			Owner:   runtimeContractWaiverOwner,
-			Expires: runtimeWaiverExpiry,
-			Reason:  reason,
-		},
-	}
 }
 
 func notApplicableRuntime(constructor SymbolRef, reason string) ContractClaim {

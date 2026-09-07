@@ -578,7 +578,7 @@ func TestCatalogBindsFakeAndBothSubprocessConstructors(t *testing.T) {
 
 func TestCatalogBindsACPWithDirAndDefersDefaultConstructor(t *testing.T) {
 	var withDirProof *ProofRef
-	var defaultWaiver *Waiver
+	var defaultReason string
 
 	for _, entry := range Catalog() {
 		if entry.ID != "runtime.builtin.acp" {
@@ -592,10 +592,10 @@ func TestCatalogBindsACPWithDirAndDefersDefaultConstructor(t *testing.T) {
 				}
 				withDirProof = claim.Proof
 			case repoSymbol("internal/runtime/acp", "NewSeamBacked"):
-				if claim.Disposition != DispositionWaived {
-					t.Errorf("ACP default disposition = %q, want %q", claim.Disposition, DispositionWaived)
+				if claim.Disposition != DispositionNotApplicable {
+					t.Errorf("ACP default disposition = %q, want %q", claim.Disposition, DispositionNotApplicable)
 				}
-				defaultWaiver = claim.Waiver
+				defaultReason = claim.NotApplicableReason
 			}
 		}
 	}
@@ -609,14 +609,14 @@ func TestCatalogBindsACPWithDirAndDefersDefaultConstructor(t *testing.T) {
 	if got, want := renderSymbolRefs(withDirProof.AllowedCalls), "fmt.Sprintf, internal/runtime/acp.acpConformanceCommand, internal/runtime/acp.acpConformanceDir, sync/atomic.AddInt64"; got != want {
 		t.Errorf("ACP WithDir allowed calls = %q, want %q", got, want)
 	}
-	if defaultWaiver == nil || defaultWaiver.Owner != "ga-80po0c.3" {
-		t.Errorf("ACP default waiver = %+v, want ga-80po0c.3 ownership", defaultWaiver)
+	if defaultReason == "" {
+		t.Errorf("ACP default not-applicable reason is missing")
 	}
 }
 
 func TestCatalogBindsExecCompositionToSeamBackedContract(t *testing.T) {
 	var proof *ProofRef
-	var t3Waiver *Waiver
+	var t3Reason string
 
 	for _, entry := range Catalog() {
 		if entry.ID != "runtime.builtin.exec" {
@@ -630,10 +630,10 @@ func TestCatalogBindsExecCompositionToSeamBackedContract(t *testing.T) {
 				}
 				proof = claim.Proof
 			case repoSymbol("internal/runtime/t3bridge", "NewSeamBacked"):
-				if claim.Disposition != DispositionWaived {
-					t.Errorf("legacy T3 exec-prefix disposition = %q, want %q", claim.Disposition, DispositionWaived)
+				if claim.Disposition != DispositionNotApplicable {
+					t.Errorf("legacy T3 exec-prefix disposition = %q, want %q", claim.Disposition, DispositionNotApplicable)
 				}
-				t3Waiver = claim.Waiver
+				t3Reason = claim.NotApplicableReason
 			}
 		}
 	}
@@ -647,8 +647,8 @@ func TestCatalogBindsExecCompositionToSeamBackedContract(t *testing.T) {
 	if got, want := renderSymbolRefs(proof.AllowedCalls), "fmt.Sprintf, internal/runtime/exec.execConformanceScript, sync/atomic.AddInt64"; got != want {
 		t.Errorf("exec.NewSeamBacked allowed calls = %q, want %q", got, want)
 	}
-	if t3Waiver == nil || t3Waiver.Owner != "ga-80po0c.3" {
-		t.Errorf("legacy T3 exec-prefix waiver = %+v, want ga-80po0c.3 ownership", t3Waiver)
+	if t3Reason == "" {
+		t.Errorf("legacy T3 exec-prefix not-applicable reason is missing")
 	}
 }
 
@@ -1615,7 +1615,7 @@ func TestCatalogReturnsIndependentEntries(t *testing.T) {
 	first[0].Claims[0].Contract = ContractID("mutated.contract")
 	first[0].Claims[0].Proof.File = "mutated-proof.go"
 	first[0].Claims[0].Proof.AllowedCalls[0].Name = "MutatedCall"
-	first[3].Claims[0].Waiver.Owner = "mutated-owner"
+	first[3].Claims[0].NotApplicableReason = "mutated-reason"
 	first[len(first)-1].Source.Function = "mutatedSource"
 
 	second := Catalog()
@@ -1640,8 +1640,8 @@ func TestCatalogReturnsIndependentEntries(t *testing.T) {
 	if got := second[0].Claims[0].Proof.AllowedCalls[0].Name; got != "Sprintf" {
 		t.Errorf("Catalog() proof allowed call leaked mutation: %q", got)
 	}
-	if second[3].Claims[0].Waiver.Owner != "ga-80po0c.3" {
-		t.Errorf("Catalog() waiver leaked mutation: %q", second[3].Claims[0].Waiver.Owner)
+	if second[3].Claims[0].NotApplicableReason != "NewSeamBacked always uses shared os.TempDir()/gc-acp state; the WithDir proof does not exercise that composition" {
+		t.Errorf("Catalog() not-applicable reason leaked mutation: %q", second[3].Claims[0].NotApplicableReason)
 	}
 	if second[len(second)-1].Source.Function != "resolveSessionTransportProvider" {
 		t.Errorf("Catalog() source leaked mutation: %q", second[len(second)-1].Source.Function)
