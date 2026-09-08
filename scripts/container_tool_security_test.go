@@ -13,7 +13,7 @@ func TestContainerCLIToolsRebuildWithPatchedGRPC(t *testing.T) {
 		ghVersion                 = "2.96.0"
 		ghSourceRef               = "b300f2ec7ec9dc9addc39b2ad88c54097ded7ca0"
 		doltSourceRef             = "781cbb730221ea7df4fc7995255bb336df9c3864"
-		grpcVersion               = "1.82.1"
+		grpcVersion               = "1.83.0"
 		ghSourceSHA256            = "a0c18c98c73f7333f73e19b3a0bf5bd18673f3dc226193ab6478b3ea1ea18f03"
 		doltSourceSHA256          = "0b0c9bce8baef26baa7e0e5825cd2d7d6101daf6fc9673f38dac9670afb66847"
 		doltToolchainRelease      = "20260611_0.0.5_trixie"
@@ -65,22 +65,32 @@ func TestContainerCLIToolsRebuildWithPatchedGRPC(t *testing.T) {
 
 func TestAgentImageRebuildsBDAndGCWithPatchedGRPC(t *testing.T) {
 	const (
-		bdSourceRef    = "bf97b73749ac3ef2fca2365b54537ac041ad4293"
-		bdSourceSHA256 = "a8b1d8dd85b2c008093615cb85937067a9597e760e8d39f93fe55f5c1cbb4d37"
-		bdBuild        = "bf97b73749"
+		bdSourceRef    = "c0d8da42de5fd15c95adac85e342ba4a121da0fb"
+		bdSourceSHA256 = "0bdedd1bdf98d1cbcb6f498b534512d1719643a28f1e30f2c2b9b94b60ce62ec"
+		bdBuild        = "c0d8da42de"
 		bdBranch       = "HEAD"
-		grpcVersion    = "1.82.1"
+		grpcVersion    = "1.83.0"
+		// bdSourceVersion is the version string cmd/bd/version.go declares at
+		// bdSourceRef. The agent image builds bd from source at that commit
+		// (BD_CURRENT_REF), and the Dockerfile's build step greps version.go for
+		// this exact value, so the ARG BD_VERSION stamp must equal it. It is the
+		// bleeding-edge source version, NOT deps.env BD_VERSION (the installable
+		// default, frozen on its own published-release gating story): the two are
+		// independent anchors that happened to coincide only while both sat in the
+		// 1.1.0 era.
+		bdSourceVersion = "v1.2.2"
 	)
 
 	root := repoRoot(t)
-	bdVersion := readDotenv(t, root+"/deps.env")["BD_VERSION"]
-	if bdVersion != "v1.1.0" {
-		t.Fatalf("deps.env BD_VERSION = %q, want v1.1.0 for the pinned source build", bdVersion)
-	}
-
+	// The agent image stamps the bd it builds from source with the version that
+	// source declares (bdSourceVersion), not deps.env BD_VERSION. deps.env
+	// BD_VERSION is the installable-default release and is validated separately by
+	// TestBDVersionPins; asserting it here would re-weld the source-build stamp to
+	// the installable default, the coupling that silently broke the docker build's
+	// version.go grep the moment BD_CURRENT_REF advanced past the 1.1.0 era.
 	dockerfile := readFile(t, root, "contrib/k8s/Dockerfile.agent")
 	for _, want := range []string{
-		"ARG BD_VERSION=" + bdVersion,
+		"ARG BD_VERSION=" + bdSourceVersion,
 		"ARG BD_SOURCE_REF=" + bdSourceRef,
 		"ARG BD_SOURCE_SHA256=" + bdSourceSHA256,
 		"ARG BD_BUILD=" + bdBuild,
