@@ -1,3 +1,9 @@
+gascity (1.4.1.3) smurf; urgency=medium
+
+  * Merge Schema 66 work.
+
+ -- Matthias Urlichs <matthias@urlichs.de>  Tue, 08 Sep 2026 08:16:48 +0200
+
 gascity (1.4.1.1) smurf; urgency=medium
 
   * Merge origin/main
