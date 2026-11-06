@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"github.com/gastownhall/gascity/internal/formula"
 	"github.com/gastownhall/gascity/internal/formulatest"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/orders"
 	"github.com/gastownhall/gascity/internal/processgroup/processgrouptest"
 )
@@ -1590,6 +1592,77 @@ func TestOrderDispatchCooldownNotDue(t *testing.T) {
 	}
 }
 
+// cooldownEventFallbackOrders returns the single city-level cooldown order the
+// event-fallback dispatcher tests share. Pool and FormulaLayer are set so a due
+// order genuinely materializes beads — otherwise the "cooldown held" assertion
+// below would pass for the wrong reason.
+func cooldownEventFallbackOrders() []orders.Order {
+	return []orders.Order{{
+		Name:         "test-order",
+		Trigger:      "cooldown",
+		Interval:     "24h",
+		Formula:      "test-formula",
+		Pool:         "worker",
+		FormulaLayer: sharedTestFormulaDir,
+	}}
+}
+
+// TestOrderDispatchCooldownHonoursEventFallbackAfterBeadPrune pins the wiring
+// in memoryOrderDispatcher.dispatch that hands m.ep to
+// orders.LastRunFuncWithEventFallback: with every order-run tracking bead
+// compacted away, a recent order.fired event must still hold the cooldown
+// closed.
+func TestOrderDispatchCooldownHonoursEventFallbackAfterBeadPrune(t *testing.T) {
+	store := beads.NewMemStore() // no order-run:test-order bead — pruned
+
+	ep := events.NewFake()
+	ep.Record(events.Event{
+		Type:    events.OrderFired,
+		Subject: "test-order", // city-level order: ScopedName() == Name
+		Ts:      time.Now().Add(-10 * time.Minute),
+	})
+
+	ad := buildOrderDispatcherFromList(cooldownEventFallbackOrders(), store, ep)
+	if ad == nil {
+		t.Fatal("expected non-nil dispatcher")
+	}
+
+	ad.dispatch(context.Background(), t.TempDir(), time.Now())
+	ad.drain(context.Background())
+
+	if all := trackingBeads(t, store, "order-run:test-order"); len(all) != 0 {
+		t.Fatalf("expected no dispatch (event fallback should hold the cooldown), got %d bead(s)", len(all))
+	}
+}
+
+// TestOrderDispatchCooldownDispatchesWhenEventFallbackIsStale is the negative
+// half of the test above: same pruned store and same order, but the only
+// order.fired event is older than the interval, so the order must dispatch.
+// Without this, a dispatch broken for any unrelated reason would let the
+// cooldown-held assertion pass vacuously.
+func TestOrderDispatchCooldownDispatchesWhenEventFallbackIsStale(t *testing.T) {
+	store := beads.NewMemStore() // no order-run:test-order bead — pruned
+
+	ep := events.NewFake()
+	ep.Record(events.Event{
+		Type:    events.OrderFired,
+		Subject: "test-order",
+		Ts:      time.Now().Add(-48 * time.Hour),
+	})
+
+	ad := buildOrderDispatcherFromList(cooldownEventFallbackOrders(), store, ep)
+	if ad == nil {
+		t.Fatal("expected non-nil dispatcher")
+	}
+
+	ad.dispatch(context.Background(), t.TempDir(), time.Now())
+	ad.drain(context.Background())
+
+	if all := trackingBeads(t, store, "order-run:test-order"); len(all) == 0 {
+		t.Fatal("expected dispatch (last order.fired is older than the interval), got no beads")
+	}
+}
+
 type strictOpenWorkListCountingStore struct {
 	beads.Store
 
@@ -1709,15 +1782,24 @@ func TestOrderDispatchRespectsMaxDispatchesPerTick(t *testing.T) {
 	}
 }
 
+// TestOrderDispatchBudgetRotatesAcrossAlwaysDueOrders pins the rotation: a
+// budget smaller than the due set must hand every order a turn across
+// consecutive ticks rather than replaying the head of the list.
+//
+// The orders are cooldown, not condition. Condition orders no longer consult
+// the budget at all (see TestDispatchFiresDueConditionOrderOutsideTheRotation-
+// Budget), so building the corpus out of them would make this pass on the
+// first tick and stop measuring the cursor. A 1ms interval against ticks a
+// second apart is the always-due shape on the budgeted path.
 func TestOrderDispatchBudgetRotatesAcrossAlwaysDueOrders(t *testing.T) {
 	store := beads.NewMemStore()
 	var aa []orders.Order
 	for i := 0; i < 5; i++ {
 		aa = append(aa, orders.Order{
-			Name:    fmt.Sprintf("condition-%d", i),
-			Trigger: "condition",
-			Check:   "true",
-			Exec:    "true",
+			Name:     fmt.Sprintf("cooldown-%d", i),
+			Trigger:  "cooldown",
+			Interval: "1ms",
+			Exec:     "true",
 		})
 	}
 	ad := buildOrderDispatcherFromListExec(aa, store, nil, func(context.Context, string, string, []string) ([]byte, error) {
@@ -1729,14 +1811,17 @@ func TestOrderDispatchBudgetRotatesAcrossAlwaysDueOrders(t *testing.T) {
 	m := ad.(*memoryOrderDispatcher)
 	m.maxDispatchesPerTick = 2
 
-	now := time.Date(2026, 5, 19, 2, 30, 0, 0, time.UTC)
+	// Anchored to wall clock: a tracking bead's CreatedAt is real time, so a
+	// fixed fake 'now' in the past would leave every fired order's cooldown
+	// clock reading negative and never due again.
+	now := time.Now()
 	for i := 0; i < 3; i++ {
 		ad.dispatch(context.Background(), t.TempDir(), now.Add(time.Duration(i)*time.Second))
 		ad.drain(context.Background())
 	}
 
 	for i := 0; i < 5; i++ {
-		label := fmt.Sprintf("order-run:condition-%d", i)
+		label := fmt.Sprintf("order-run:cooldown-%d", i)
 		if got := len(trackingBeads(t, store, label)); got == 0 {
 			t.Fatalf("%s did not dispatch under a rotating budget", label)
 		}
@@ -3408,6 +3493,182 @@ func TestOrderDispatchExecTimeout(t *testing.T) {
 	}
 }
 
+// A run its order timeout stopped used to fail with the runner's error alone:
+// "context deadline exceeded" from a runner that reports the deadline (the
+// production one does), "signal: killed" from one that reports the kill.
+// Neither says the order timed out, or after how long. The order.failed event
+// and the log now name the timeout, and keep the runner's own error.
+func TestOrderDispatchExecTimeoutFailureNamesTheTimeout(t *testing.T) {
+	const wantTimeout = "order timeout of 100ms exceeded"
+	tests := []struct {
+		name string
+		// runErr is what the runner returns once the timeout has stopped it.
+		runErr  func(ctx context.Context) error
+		wantMsg func(t *testing.T, msg string)
+	}{
+		{
+			name:   "runner returns the context error",
+			runErr: func(ctx context.Context) error { return ctx.Err() },
+			wantMsg: func(t *testing.T, msg string) {
+				if !strings.Contains(msg, wantTimeout) || !strings.Contains(msg, "context deadline exceeded") {
+					t.Fatalf("order.failed message = %q, want the timeout named and the runner's error kept", msg)
+				}
+			},
+		},
+		{
+			name:   "runner reports the kill signal",
+			runErr: func(context.Context) error { return errors.New("signal: killed") },
+			wantMsg: func(t *testing.T, msg string) {
+				if !strings.Contains(msg, wantTimeout) || !strings.Contains(msg, "signal: killed") {
+					t.Fatalf("order.failed message = %q, want the timeout named and the runner's error kept", msg)
+				}
+			},
+		},
+		{
+			name:   "runner returns the context cause",
+			runErr: context.Cause,
+			wantMsg: func(t *testing.T, msg string) {
+				if msg != wantTimeout {
+					t.Fatalf("order.failed message = %q, want exactly %q (named once)", msg, wantTimeout)
+				}
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			var rec memRecorder
+			var stderr bytes.Buffer
+			m := &memoryOrderDispatcher{
+				aa: []orders.Order{{
+					Name:     "slow-exec",
+					Trigger:  "cooldown",
+					Interval: "1m",
+					Exec:     "scripts/slow.sh",
+					Timeout:  "100ms",
+				}},
+				storeFn: func(_ execStoreTarget) (beads.Store, error) { return store, nil },
+				execRun: func(ctx context.Context, _, _ string, _ []string) ([]byte, error) {
+					<-ctx.Done()
+					return nil, tt.runErr(ctx)
+				},
+				rec:    &rec,
+				stderr: lockedStderr(&stderr),
+				cfg:    &config.City{},
+			}
+			m.dispatch(context.Background(), t.TempDir(), time.Now())
+			m.drain(context.Background())
+
+			tt.wantMsg(t, orderFailedMessage(t, &rec, "slow-exec"))
+			if !strings.Contains(stderr.String(), wantTimeout) {
+				t.Fatalf("dispatch log = %q, want the timeout named", stderr.String())
+			}
+		})
+	}
+}
+
+// Only the order's own timeout is reported as one: a run the controller
+// cancels (shutdown, config reload) keeps reporting the cancellation.
+func TestOrderDispatchExecCanceledFailureDoesNotClaimATimeout(t *testing.T) {
+	store := beads.NewMemStore()
+	var rec memRecorder
+	started := make(chan struct{})
+	dispatchCtx, dispatchCancel := context.WithCancel(context.Background())
+	m := &memoryOrderDispatcher{
+		aa: []orders.Order{{
+			Name:     "long-exec",
+			Trigger:  "cooldown",
+			Interval: "1m",
+			Exec:     "scripts/long.sh",
+			Timeout:  "1h",
+		}},
+		storeFn: func(_ execStoreTarget) (beads.Store, error) { return store, nil },
+		execRun: func(ctx context.Context, _, _ string, _ []string) ([]byte, error) {
+			close(started)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+		rec:            &rec,
+		stderr:         lockedStderr(&bytes.Buffer{}),
+		cfg:            &config.City{},
+		dispatchCtx:    dispatchCtx,
+		dispatchCancel: dispatchCancel,
+	}
+	m.dispatch(context.Background(), t.TempDir(), time.Now())
+	awaitClose(t, started, "exec runner start")
+	m.cancel()
+	m.drain(context.Background())
+
+	msg := orderFailedMessage(t, &rec, "long-exec")
+	if strings.Contains(msg, "order timeout") {
+		t.Fatalf("order.failed message = %q, a canceled run must not be reported as a timeout", msg)
+	}
+	if !strings.Contains(msg, context.Canceled.Error()) {
+		t.Fatalf("order.failed message = %q, want the cancellation reported", msg)
+	}
+}
+
+// stalledGraphApplyStore is a MemStore whose graph apply runs until the
+// caller's context ends, as a graph apply against a wedged server does.
+type stalledGraphApplyStore struct {
+	*beads.MemStore
+}
+
+func (s stalledGraphApplyStore) ApplyGraphPlan(ctx context.Context, _ *beads.GraphApplyPlan) (*beads.GraphApplyResult, error) { //nolint:unparam // interface compliance; a stalled apply never produces a result
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// A formula order's timeout bounds the wisp it writes, and a wisp the timeout
+// stops fails the order with the timeout named, the same as an exec order.
+func TestOrderDispatchWispTimeoutFailureNamesTheTimeout(t *testing.T) {
+	prevGraphApply := molecule.IsGraphApplyEnabled()
+	molecule.SetGraphApplyEnabled(true)
+	t.Cleanup(func() { molecule.SetGraphApplyEnabled(prevGraphApply) })
+
+	store := stalledGraphApplyStore{MemStore: beads.NewMemStore()}
+	var rec memRecorder
+	m := &memoryOrderDispatcher{
+		aa: []orders.Order{{
+			Name:         "slow-wisp",
+			Trigger:      "cooldown",
+			Interval:     "1m",
+			Formula:      "test-formula",
+			FormulaLayer: sharedTestFormulaDir,
+			Timeout:      "100ms",
+		}},
+		storeFn: func(_ execStoreTarget) (beads.Store, error) { return store, nil },
+		rec:     &rec,
+		stderr:  lockedStderr(&bytes.Buffer{}),
+		cfg:     &config.City{},
+	}
+	m.dispatch(context.Background(), t.TempDir(), time.Now())
+	m.drain(context.Background())
+
+	msg := orderFailedMessage(t, &rec, "slow-wisp")
+	if !strings.Contains(msg, "order timeout of 100ms exceeded") {
+		t.Fatalf("order.failed message = %q, want the order timeout named", msg)
+	}
+}
+
+// orderFailedMessage returns the message of the last order.failed event rec
+// holds for subject, failing the test when there is none.
+func orderFailedMessage(t *testing.T, rec *memRecorder, subject string) string {
+	t.Helper()
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	msg, found := "", false
+	for _, e := range rec.events {
+		if e.Type == events.OrderFailed && e.Subject == subject {
+			msg, found = e.Message, true
+		}
+	}
+	if !found {
+		t.Fatalf("no order.failed event for %s; events = %+v", subject, rec.events)
+	}
+	return msg
+}
+
 func TestShellExecRunnerDoesNotStartWhenContextCanceled(t *testing.T) {
 	workDir := t.TempDir()
 	markerPath := filepath.Join(workDir, "started")
@@ -4110,6 +4371,124 @@ func TestSweepClosedOrderTrackingRetentionKeepsLatestTenPerOrderAcrossTiers(t *t
 		if _, err := store.Get(id); err != nil {
 			t.Fatalf("%s should be preserved: %v", id, err)
 		}
+	}
+}
+
+// TestSweepClosedOrderTrackingRetentionRetainsRootsThatStillOwnOpenSteps is the
+// ga-ejwo1q regression: the retention prune deleted an expired CLOSED tracking
+// root without looking at its descendants, leaving live steps rootless. A
+// rootless step is unworkable by construction — it can only fail
+// an out-of-vocabulary failure class and mail an escalation — so the prune manufactured noise
+// out of live work (ga-033u0e).
+//
+// The guard is descendant-state-sensitive, not a blanket "never delete a root":
+// alpha-00 owns an OPEN step and is retained, while alpha-01 owns only a CLOSED
+// step and still prunes on the same sweep.
+func TestSweepClosedOrderTrackingRetentionRetainsRootsThatStillOwnOpenSteps(t *testing.T) {
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	beadTime := now.Add(-48 * time.Hour)
+	seed := make([]beads.Bead, 0, 14)
+	for i := 0; i < 12; i++ {
+		seed = append(seed, beads.Bead{
+			ID:        fmt.Sprintf("alpha-%02d", i),
+			Title:     "order:alpha",
+			Status:    "closed",
+			Type:      "task",
+			CreatedAt: beadTime.Add(time.Duration(i) * time.Minute),
+			Labels:    []string{"order-run:alpha", labelOrderTracking},
+		})
+	}
+	seed = append(seed,
+		beads.Bead{
+			ID: "alpha-00-step", Title: "live step", Status: "open", Type: "task",
+			CreatedAt: beadTime, Ephemeral: true,
+			Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: "alpha-00"},
+		},
+		beads.Bead{
+			ID: "alpha-01-step", Title: "finished step", Status: "closed", Type: "task",
+			CreatedAt: beadTime, Ephemeral: true,
+			Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: "alpha-01"},
+		},
+	)
+	store := beads.NewMemStoreFrom(100, seed, nil)
+
+	var (
+		deleted int
+		err     error
+	)
+	logOutput := captureWispGCLog(t, func() {
+		deleted, err = sweepClosedOrderTrackingRetention(store, now, orderTrackingRetentionPolicy{
+			deleteAfterClose: 24 * time.Hour,
+			retainLast:       minClosedOrderTrackingRetained,
+		}, nil)
+	})
+	if err != nil {
+		t.Fatalf("sweepClosedOrderTrackingRetention: %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("deleted = %d, want 1 (alpha-01 only; alpha-00 still owns an open step)", deleted)
+	}
+	// A retained root is only actionable if the log says WHICH root: a count
+	// alone leaves the operator to re-derive it from the store.
+	if !strings.Contains(logOutput, "alpha-00") {
+		t.Fatalf("retention log = %q, want the retained root alpha-00 named", logOutput)
+	}
+	if strings.Contains(logOutput, "alpha-01") {
+		t.Fatalf("retention log = %q, names alpha-01, which was pruned, not retained", logOutput)
+	}
+
+	// Assert the ROOT/STEP PAIR, not just the root's survival: the defect is
+	// the step outliving its root, so read the step's own pointer back and
+	// require it to still resolve.
+	step, err := store.Get("alpha-00-step")
+	if err != nil {
+		t.Fatalf("open step must not be deleted: %v", err)
+	}
+	if _, err := store.Get(step.Metadata[beadmeta.RootBeadIDMetadataKey]); err != nil {
+		t.Fatalf("open step left rootless — this is the ga-ejwo1q defect: %v", err)
+	}
+
+	if _, err := store.Get("alpha-01"); !errors.Is(err, beads.ErrNotFound) {
+		t.Fatalf("alpha-01 owns only closed steps and must still prune: err = %v", err)
+	}
+}
+
+func TestSweepClosedOrderTrackingRetentionBoundedRetainsRootsThatStillOwnOpenSteps(t *testing.T) {
+	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	beadTime := now.Add(-48 * time.Hour)
+	seed := make([]beads.Bead, 0, 14)
+	for i := 0; i < 12; i++ {
+		seed = append(seed, beads.Bead{
+			ID:        fmt.Sprintf("alpha-%02d", i),
+			Title:     "order:alpha",
+			Status:    "closed",
+			Type:      "task",
+			CreatedAt: beadTime.Add(time.Duration(i) * time.Minute),
+			Labels:    []string{"order-run:alpha", labelOrderTracking},
+		})
+	}
+	seed = append(seed, beads.Bead{
+		ID: "alpha-00-step", Title: "live step", Status: "open", Type: "task",
+		CreatedAt: beadTime, Ephemeral: true,
+		Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: "alpha-00"},
+	})
+	store := beads.NewMemStoreFrom(100, seed, nil)
+
+	deleted, err := sweepClosedOrderTrackingRetentionBounded(store, now, orderTrackingRetentionPolicy{
+		deleteAfterClose: 24 * time.Hour,
+		retainLast:       minClosedOrderTrackingRetained,
+	}, nil, 10)
+	if err != nil {
+		t.Fatalf("sweepClosedOrderTrackingRetentionBounded: %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("deleted = %d, want 1 (alpha-01 only)", deleted)
+	}
+	if _, err := store.Get("alpha-00"); err != nil {
+		t.Fatalf("alpha-00 owns an open step and must be retained: %v", err)
+	}
+	if _, err := store.Get("alpha-00-step"); err != nil {
+		t.Fatalf("open step must not be stranded: %v", err)
 	}
 }
 
@@ -9441,20 +9820,32 @@ func TestOrderExecEnvReservedKeysCoverProjectedEnv(t *testing.T) {
 		t.Fatalf("orderExecEnvWithError() error = %v", err)
 	}
 
-	overridable := make(map[string]bool, len(githubTokenExecEnvKeys))
-	for _, key := range githubTokenExecEnvKeys {
+	// bdPinExecEnvKeys are the other deliberately-overridable keys. BD_BIN
+	// carries the workspace bd pin and, since ga-weekw, is projected even when
+	// empty so a stale inherited value is masked. It has never been reserved:
+	// [order.env] BD_BIN already overrode a configured pin before ga-weekw,
+	// and that fix deliberately does not change what an order may override.
+	bdPinExecEnvKeys := []string{"BD_BIN"}
+	deliberatelyOverridable := append(append([]string{}, githubTokenExecEnvKeys...), bdPinExecEnvKeys...)
+	overridable := make(map[string]bool, len(deliberatelyOverridable))
+	for _, key := range deliberatelyOverridable {
 		overridable[key] = true
 	}
 
 	var unreserved []string
 	projectedOverridable := 0
+	projectedBdPin := false
 	for _, entry := range envSlice {
 		key, _, ok := strings.Cut(entry, "=")
 		if !ok {
 			continue
 		}
 		if overridable[key] {
-			projectedOverridable++
+			if slices.Contains(bdPinExecEnvKeys, key) {
+				projectedBdPin = true
+			} else {
+				projectedOverridable++
+			}
 			continue
 		}
 		if !isReservedOrderExecEnvKey(key) {
@@ -9475,6 +9866,11 @@ func TestOrderExecEnvReservedKeysCoverProjectedEnv(t *testing.T) {
 	if projectedOverridable != len(githubTokenExecEnvKeys) {
 		t.Fatalf("projected %d of %d deliberately-overridable keys %v; either the projection dropped one, which the allowlist would otherwise mask, or a key was added to that list without a t.Setenv in this test. env=%v",
 			projectedOverridable, len(githubTokenExecEnvKeys), githubTokenExecEnvKeys, envSlice)
+	}
+	// Same soundness check for the bd pin: with no workspace pin configured
+	// here, BD_BIN must still be projected (empty) to mask an inherited value.
+	if !projectedBdPin {
+		t.Fatalf("BD_BIN not projected into order exec env; the empty pin must mask an inherited BD_BIN (ga-weekw). env=%v", envSlice)
 	}
 }
 
@@ -10617,4 +11013,54 @@ description = "Handle {{subject}} now."
 	if strings.Contains(work.Description, "{{subject}}") {
 		t.Fatalf("step description = %q left the placeholder unresolved", work.Description)
 	}
+}
+
+// TestDispatchWispResolvesFormulaFromAnyConfiguredLayer is the controller-path
+// regression for #4378: dispatchWisp must resolve an order's formula from every
+// layer the order's scope configures, not just the layer the ORDER FILE was
+// found in. This is the controller/webhook dispatch path — the one the issue was
+// filed against. Pre-fix, searchPaths was []string{a.FormulaLayer}, so an order
+// whose own layer does not ship the formula could never dispatch.
+func TestDispatchWispResolvesFormulaFromAnyConfiguredLayer(t *testing.T) {
+	packFormulaDir := t.TempDir()
+	orderOwnLayer := t.TempDir() // deliberately EMPTY: does not ship the formula
+	writeFile(t, filepath.Join(packFormulaDir, "pack-formula.toml"), `
+formula = "pack-formula"
+version = 1
+
+[[steps]]
+id = "work"
+title = "Do work"
+`)
+
+	store := beads.NewMemStore()
+	a := orders.Order{
+		Name:         "cross-layer-order",
+		Trigger:      "manual",
+		Formula:      "pack-formula",
+		FormulaLayer: orderOwnLayer,
+	}
+
+	m := &memoryOrderDispatcher{
+		rec:      events.Discard,
+		stderr:   lockedStderr(&bytes.Buffer{}),
+		cfg:      &config.City{FormulaLayers: config.FormulaLayers{City: []string{packFormulaDir}}},
+		cityName: "test-city",
+	}
+	m.dispatchWisp(context.Background(), store, execStoreTarget{}, a, t.TempDir(), "gc-tracking", nil)
+
+	all, err := store.List(beads.ListQuery{IncludeClosed: true, AllowScan: true})
+	if err != nil {
+		t.Fatalf("store.List: %v", err)
+	}
+	for i := range all {
+		if all[i].Title == "Do work" {
+			return
+		}
+	}
+	var titles []string
+	for _, b := range all {
+		titles = append(titles, b.Title)
+	}
+	t.Fatalf("dispatchWisp created no step bead from a formula shipped by a non-own layer (the #4378 bug); titles=%v", titles)
 }

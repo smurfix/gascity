@@ -51,6 +51,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -137,6 +138,23 @@ func (r *storageRoutes) hasLegacyResidents(store beads.Store) bool {
 // is the busiest one-shot route in the CLI: the door no longer keeps a probe of
 // its own, so a binding certified clean here is a binding that path will not
 // read. A false clean is a lost bead, which is why every unknown answers true.
+//
+// # The cost, and why it is paid rather than written down
+//
+// The verdict covers the binding's WHOLE history and not its working set, so
+// it is never free: a store that answers it itself (beads.NamespaceCensus)
+// costs 0.4ms at 1k rows and 3.2ms at 10k, and one that has to be listed
+// instead costs 97ms at 10k (internal/storeref/relic_census_bench_test.go).
+// "Once per process" is what bounds it — the one-shot funnel takes it inside a
+// sync.Once per city (cliStorageRoutes) and the controller takes it once at boot
+// — and the verdict lives in the routes value those callers already hold.
+//
+// It is deliberately NOT remembered on disk. A note saying "this binding holds
+// relics" is a status file: it survives an operator rebuilding or re-pointing
+// the binding, nothing clears it, and a later `gc` then keeps or retires a probe
+// on a verdict no store agrees with. Querying live state is the house rule
+// (AGENTS.md), so the answer stays a read and the saving comes from making the
+// read cheaper. TestBootCensusIsLiveAndLeavesNothingOnDisk pins both halves.
 func censusBindingRelics(routes *storageRoutes) {
 	if routes == nil {
 		return
@@ -165,6 +183,29 @@ func (r *storageRoutes) storeFor(class coordclass.Class) (beads.Store, bool) {
 	}
 	store, ok := r.stores[class]
 	return store, ok
+}
+
+// distinctEngines returns each store these routes serve once, in class order:
+// one binding engine serves every class assigned to it, so a per-class walk
+// would report it once per class.
+//
+// residency:allow — the binding engines themselves, for the conditional-writes
+// preflight and status rows; resolves no bead.
+func (r *storageRoutes) distinctEngines() []beads.Store {
+	if r == nil {
+		return nil
+	}
+	var engines []beads.Store
+	seen := make(map[beads.Store]bool, 1)
+	for _, class := range coordclass.Classes() {
+		store, ok := r.stores[class]
+		if !ok || store == nil || seen[store] {
+			continue
+		}
+		seen[store] = true
+		engines = append(engines, store)
+	}
+	return engines
 }
 
 // close releases every engine these routes opened, in reverse open order.
@@ -351,7 +392,7 @@ func storageBootGate(cityPath string, cfg *config.City, logPrefix string, rec ev
 	// stream reports the verdict this gate reached, and the open's own failure
 	// is what the caller prints.
 	recordStorageBindingOutcome(rec, report, "")
-	routes, err := openStorageRoutes(plan, target)
+	routes, err := openStorageRoutes(plan, target, cfg, cityPath, rec)
 	if err != nil {
 		return nil, err
 	}
@@ -375,6 +416,20 @@ func storageBootGate(cityPath string, cfg *config.City, logPrefix string, rec ev
 func revertHoldingNote(shape storageSplitShape, cityPath string) (infraMigrationReport, bool) {
 	if shape != storageSplitNone {
 		return infraMigrationReport{}, false
+	}
+	// A cleared work store holds no infrastructure state at all, so a revert
+	// there would start the city empty. It is held first, because its remedy —
+	// restoring the backup — is the one that does not lose the pre-cutover rows.
+	if note, present, err := readInfraClearedNote(cityPath); present {
+		if err != nil {
+			note = infraClearedNote{Backup: "(the note is unreadable: " + err.Error() + ")"}
+		}
+		return infraMigrationReport{
+			Outcome:        infraMigrationGenesisBlocked,
+			Cleared:        &note,
+			ServedNotePath: infraClearedNotePath(cityPath),
+			Target:         infraBindingTarget{Binding: config.StorageWorkBinding},
+		}, true
 	}
 	blocked, held := servedBindingNoteHold(cityPath, config.StorageWorkBinding, "", "")
 	if !held {
@@ -645,6 +700,7 @@ var storageBindingEventTypes = map[infraMigrationOutcome]string{
 	infraMigrationStranded:         events.StorageBindingUnconverged,
 	infraMigrationBornSplitBlocked: events.StorageBindingUnconverged,
 	infraMigrationGenesisBlocked:   events.StorageBindingUnconverged,
+	infraMigrationRetained:         events.StorageBindingUnconverged,
 	infraMigrationUncheckable:      events.StorageBindingUncheckable,
 }
 
@@ -662,11 +718,12 @@ func recordStorageBindingOutcome(rec events.Recorder, report infraMigrationRepor
 		return
 	}
 	raw, err := json.Marshal(storebinding.StorageBindingOutcomePayload{
-		Binding:     report.Target.Binding,
-		Database:    report.Target.Database,
-		Outcome:     report.Outcome.String(),
-		Invariant:   invariant,
-		ProvenBeads: report.ProvenBeads,
+		Binding:        report.Target.Binding,
+		Database:       report.Target.Database,
+		Outcome:        report.Outcome.String(),
+		Invariant:      invariant,
+		ProvenBeads:    report.ProvenBeads,
+		LostCrossEdges: report.LostCrossEdges,
 	})
 	if err != nil {
 		return
@@ -688,7 +745,15 @@ func recordStorageBindingOutcome(rec events.Recorder, report infraMigrationRepor
 // nothing here changes. A planned binding whose provider does not implement it
 // is a refusal that names the provider — never a fall-through to the work
 // store, which would serve a relocated class out of the ledger it was moved off.
-func openStorageRoutes(plan *storebinding.StoragePlan, target infraBindingTarget) (*storageRoutes, error) {
+//
+// The engine is stamped with the city's beads.conditional_writes mode here,
+// because no store factory opened it: unstamped, every fenced write to a
+// relocated class resolves as legacy and lands unconditionally. An auto
+// degrade goes to rec when the caller holds one (the controller) and to the
+// city's event log otherwise. A nil cfg leaves the engine unstamped, which
+// only the read-only census may ask for: unstamped resolves as legacy, and it
+// never writes.
+func openStorageRoutes(plan *storebinding.StoragePlan, target infraBindingTarget, cfg *config.City, cityPath string, rec events.Recorder) (*storageRoutes, error) {
 	if plan == nil {
 		return nil, errors.New("storage routing: no resolved plan")
 	}
@@ -712,6 +777,18 @@ func openStorageRoutes(plan *storebinding.StoragePlan, target infraBindingTarget
 	store, closer, err := opener.OpenEngine(planned.Spec, planned.AssignedClasses)
 	if err != nil {
 		return nil, fmt.Errorf("storage routing: opening binding %q: %w", target.Binding, err)
+	}
+	if cfg != nil {
+		storeID := "binding/" + target.Binding
+		flags, resolved := resolvedConditionalWritesFlags(cfg)
+		onDegrade := lazyConditionalWritesDegradeEmitter(cityPath, storeID, flags, resolved)
+		if rec != nil {
+			onDegrade = conditionalWritesDegradedRecorder(rec, flags, storeID)
+		}
+		kind := conditionalWritesEventStoreKind(beads.InspectConditionalWrites(store).StoreKind)
+		if err := beads.StampOpenedStore(store, kind, flags.BeadsConditionalWrites(), onDegrade, slog.Default()); err != nil {
+			return nil, errors.Join(fmt.Errorf("storage routing: binding %q: %w", target.Binding, err), closer.Close())
+		}
 	}
 	routes := &storageRoutes{
 		stores:  make(map[coordclass.Class]beads.Store, len(planned.AssignedClasses.Classes())),

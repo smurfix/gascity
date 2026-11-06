@@ -115,6 +115,7 @@ Formula:     pancakes
 Trigger:     cooldown
 Interval:    5m
 Target:      worker
+Idempotent:  false
 Source:      /Users/you/my-city/orders/pancakes-check.toml
 ```
 
@@ -173,9 +174,12 @@ Notes per trigger:
   waits `interval` since the last run. Drifts: a 3:02 run means the next is at
   3:07.
 - **`cron`** — a 5-field expression (minute, hour, day-of-month, month,
-  day-of-week) supporting `*`, integers, comma lists (`1,15`), and `*/N` steps.
-  Unlike cooldown it hits the same wall-clock times every day. Fires at most
-  once per minute.
+  day-of-week) supporting `*`, integers, comma lists (`1,15`), ranges (`9-17`),
+  and steps on either (`*/15`, `5-59/10`). A step counts from the start of its
+  range, so `*/2` on day-of-month means the 1st, 3rd, 5th. Every field is
+  bounds-checked at order discovery: an out-of-range or unparseable schedule is
+  a load error, not an order that quietly never fires. Unlike cooldown it hits
+  the same wall-clock times every day. Fires at most once per minute.
 - **`condition`** — the orchestrator runs `sh -c "<check>"` each tick, bounded by
   the order's `check_timeout` (a positive Go duration, default `10s`). This is
   separate from `timeout`, which bounds the dispatched formula/exec rather than
@@ -317,10 +321,28 @@ schedule = "0 6 * * *"
 ```
 
 Overrides match by order name and can change `enabled`, `trigger`, `interval`,
-`schedule`, `check`, `on`, `pool`, `timeout`, `idempotent`, and `env`. An
-override targeting a nonexistent order is an error, not a silent no-op — `gc
-order` commands fail; `gc start` logs the error and continues with the unmatched
-override skipped.
+`schedule`, `check`, `on`, `pool`, `timeout`, `check_timeout`, `idempotent`,
+and `env`. An override targeting a nonexistent order is an error, not a silent
+no-op — `gc order` commands fail; the orchestrator logs the error and skips
+that override and every override listed after it.
+
+An override without `rig` reaches only an order's city-level instance. A pack
+order that also runs once per rig needs `rig = "*"` to reach those instances.
+Because `"*"` matches the city-level instance too, it is the safe choice for an
+order a pack ships:
+
+```toml
+[[orders.overrides]]
+name = "orphan-sweep"
+rig = "*"
+interval = "10m"
+timeout = "5m"
+```
+
+To turn a pack's order off, use one mechanism: an override with
+`enabled = false`, or `[orders] skip`. Not both. `skip` removes the order
+before overrides apply, so an override that names a skipped order matches
+nothing and fails as described above.
 
 <Accordion title="Disambiguating overrides when an order exists both city-wide and per-rig">
 Many orders expand at scan time into one instance per rig (anything in a rig's
@@ -402,6 +424,18 @@ stale (#2893). `no_work_gate` and `idempotent` are distinct: `idempotent`
 it. Use `no_work_gate` only when the order genuinely tracks no beads — it
 disables single-flight protection, so the order must be self-idempotent or
 interval-bounded to guard against overlapping re-runs.
+
+A separate flag governs *capacity* rather than duplicates. Each tick dispatches
+only a bounded number of orders, so when general dispatch capacity is saturated
+the core fleet-health orders can be crowded out by ordinary work. Setting
+`reserved_dispatch = true` declares an order eligible for a small reserved lane
+that keeps those health orders running under saturation. Declaring it in TOML is
+the only way to grant that eligibility — the orchestrator never name-matches
+specific orders — and every order defaults opted out. Today the flag is
+**declaration-only**: the bundled health orders carry it, but no dispatcher
+consumes it yet, and it changes nothing about gate, suspension, or single-flight
+semantics — a reserved order is still skipped when its city or rig is suspended,
+still subject to the open-work gate, and still single-flighted.
 
 ## Rig-scoped orders
 

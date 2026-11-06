@@ -156,6 +156,287 @@ Choose `.no-sync` over `--skip-fetch` when a database must never reach a
 remote. `--skip-fetch` defers the push and waits for the remote to become
 usable later; `.no-sync` states that it never will.
 
+## History protection
+
+`gc dolt compact` protects two kinds of history: history that may be shared
+with other clones through a Dolt remote, and history that existed before
+compact first saw the database. Two rules enforce this.
+
+The protection is by position in the history, not by author. Every commit
+after the watermark is squashed, whoever wrote it, so a database that several
+cities write to needs extra care. See
+[Shared and non-local databases](#shared-and-non-local-databases).
+
+### Databases with remotes
+
+A database with **any** configured Dolt remote is never flattened by the
+scheduled compactor. The remote can be a team remote you cloned from, bd's
+`refs/dolt/data` sync remote, a federated city, or a DoltHub mirror.
+Flattening rewrites history, so the result would have to be force-pushed over
+every other clone. Instead, compact logs:
+
+```
+compact: db=<database> remote=<remote> remotes=<n> — history may be shared with other clones; skipping flatten and remote push ...
+```
+
+It then runs a bare `CALL DOLT_GC()`, which reclaims journal and working-set
+garbage without touching history. `.no-sync`, `--skip-fetch`, and `--dry-run`
+do not bypass this guard.
+
+Markers left by runs from before this guard existed:
+
+- **`compact-pending-gc/<database>`**: the local full GC still runs. Before
+  it runs, the log records the marker's `compacted_from_head`, which is the
+  HEAD from before the flatten. The deferred push is dropped, and the log
+  warns that the remote still holds the full history. `gc dolt sync` then
+  reports the database as diverged until you reconcile it. Either re-clone
+  from the remote, or push the flattened history during an announced window
+  (see below).
+- **`compact-pending-push/<database>`**: the marker is held untouched, and
+  nothing is force-pushed. Compact reports it on stderr, emits a
+  `dolt.compact.quarantine` event of type `compact-pending-push-held`, and
+  mails the compactor alert recipient (`GC_DOLT_COMPACT_ALERT_TO`, default
+  `mayor`). Reminders follow the same cadence as quarantine alerts. Reconcile
+  it the same way as a pending-GC marker.
+
+> **Warning:** re-cloning from the remote discards every commit made to the
+> local database since the flatten. Those writes exist only locally. Before
+> you re-clone, take a copy of `.dolt`. Then export the local changes with
+> `dolt diff <flatten-commit> HEAD`, where `<flatten-commit>` is the latest
+> `compaction: flatten history` commit, and re-apply them after the re-clone.
+> The `compacted_from_head` commit itself is gone after the full GC.
+
+To flatten a database that has a remote, first announce a compaction window to
+every clone of that history. Then run:
+
+```bash
+GC_DOLT_COMPACT_ALLOW_FEDERATED=1 gc dolt compact --only-db <database>
+```
+
+With this opt-in, compact flattens the database and **force-pushes** the
+rewritten branch, plus any `file://` backup remotes. Every other clone must
+then re-clone or hard-reset to the remote. Do not set the opt-in on the
+scheduled `mol-dog-compactor` order.
+
+### The `gc-compact-base` watermark
+
+The first time compact sees a database, it creates the Dolt tag
+`gc-compact-base` in it. The tag lives inside the database, so it survives
+runtime-state wipes and travels with `dolt backup`. Branch pushes do not carry
+it. Where the tag goes:
+
+- **Root commit**: when the commit after root is a
+  `compaction: flatten history` commit, meaning compact already manages the
+  database. Flattening continues to squash all history, as before.
+- **Root commit**: when the operator created
+  `<cityPath>/.beads/dolt/<database>/.compact-full-history` before compact
+  first saw the database.
+- **HEAD**: in every other case, such as `gc rig add --adopt` of an existing
+  `.beads/`, a `bd bootstrap` or `dolt clone`, or a database that was never
+  compacted before the upgrade. Everything up to that point is kept as it is.
+  HEAD also wins over both root cases above when more than one parentless
+  commit is reachable from HEAD (unrelated histories merged), because no
+  single root can then be trusted.
+
+A flatten soft-resets to the tag, not to root, so it squashes only the
+commits after the tag. The threshold counts only those commits too; the log
+shows them as `commits_since_base=`. An adopted database with 4,000 commits
+therefore keeps all 4,000 and gains one flatten commit each time it grows past
+the threshold.
+
+Inspect the tag with:
+
+```bash
+gc dolt sql -q "USE <database>; SELECT * FROM dolt_tags"
+```
+
+If the history is rolled back or restored to a point before the tag, the tag
+is no longer an ancestor of HEAD. Compact then refuses to flatten that
+database and fails the run until you act:
+
+```
+compact: db=<database> REFUSING flatten: gc-compact-base=<hash> is not an ancestor of HEAD=<hash> ...
+```
+
+- Delete the tag. The next run sets it again by the first-sight rule: at HEAD
+  (keeping the current history as it is), or at root if the commit after root
+  is a flatten commit or `.compact-full-history` exists:
+
+  ```bash
+  gc dolt sql -q "USE <database>; CALL DOLT_TAG('-d', 'gc-compact-base')"
+  ```
+
+- To make the whole history compactable, run
+  `touch <cityPath>/.beads/dolt/<database>/.compact-full-history` before
+  deleting the tag. The next run then sets the tag at root. Do this only if no
+  other city, clone, or client outside this city has ever written to the
+  database, including before this city started using it.
+
+A database adopted from **another** Gas City city whose compactor already
+flattened it has a flatten commit right after root. Compact treats that
+history as its own and squashes it on the next flatten. That history is
+limited to what the source city's compactor would have squashed anyway. To
+keep it, create the tag at HEAD before the first compact run:
+`CALL DOLT_TAG('gc-compact-base', 'HEAD')`.
+
+## Shared and non-local databases
+
+What the compactor does to a database depends on how each city reaches that
+database. A city's own Gas City–managed server is compacted however
+`GC_DOLT_HOST` addresses it, a non-loopback name such as `host.docker.internal`
+included. An external endpoint, meaning a Dolt server the city is configured
+to reach but does not run, is compacted only when its host is loopback: empty,
+`localhost`, `127.x.x.x`, `::1`, or `[::1]`, or the wildcard `0.0.0.0`, `::`,
+or `[::]`. Compact skips an external endpoint on any other host before it
+connects.
+
+| How a city reaches the database | What its compactor does |
+|---|---|
+| Its own bd-owned proxied store (the default for cities created by Gas City 1.5 and later) | Nothing: `gc dolt compact` prints `dolt lifecycle is owned by bd for proxied scopes; nothing to do` |
+| Its own Gas City–managed server, written only by this city | Flattens commits after the watermark, then runs a full GC |
+| Its own managed server or a loopback external endpoint, and other cities write to the same database (shared host, SSH tunnel, port forward) | Flattens **every** city's commits after the watermark into one commit |
+| An external endpoint on a non-loopback host (a remote or cloud-hosted Dolt server) | Nothing: no flatten, no GC, no watermark |
+| Either flattening row above, when the database has any Dolt remote | Bare `CALL DOLT_GC()` only, unless `GC_DOLT_COMPACT_ALLOW_FEDERATED=1`. A `compact-pending-gc/<database>` marker left by an earlier run still gets its local full GC (see [Databases with remotes](#databases-with-remotes)) |
+
+Both flattening rows wait for the commit-count threshold. A run flattens only
+once at least `GC_DOLT_COMPACT_THRESHOLD_COMMITS` (default 2000) commits
+follow the watermark; below that it logs `below_threshold` and does not
+flatten (see [Reclaiming a database stranded below the compaction
+threshold](#reclaiming-a-database-stranded-below-the-compaction-threshold)).
+
+The compactor never filters by author: every commit after the watermark is
+squashed, whoever wrote it. Authorship would not tell the cities apart anyway.
+Gas City sets no per-city commit author on the databases the compactor
+flattens, so bd commits as `beads` unless the writer's environment sets
+`GIT_AUTHOR_NAME`, and the history does not reliably say which city wrote a
+commit.
+
+### A database several cities write to
+
+If you don't want one city to squash the others' history, keep the shared
+database out of the compactor in every city that would flatten it: the city
+whose own managed server holds it, and every city that reaches it as a
+loopback external endpoint.
+
+The narrow fix lists the databases the compactor may touch and leaves the
+shared one out. The city's other databases are still compacted:
+
+```toml
+# city.toml
+[[orders.overrides]]
+name = "mol-dog-compactor"
+env = { GC_DOLT_COMPACT_ONLY_DBS = "<database>,<database>" }
+```
+
+The list is an allowlist. A database left off it is never compacted, so add
+each new rig's database when you add the rig. `gc dolt compact --dry-run`
+prints a `compact: db=<database> ...` line for every database it finds. The
+override applies only to the scheduled order. A `gc dolt compact` you run by
+hand does not see it, so pass `--only-db` there.
+
+To stop compaction in a city altogether, disable the order. This stops the
+flatten and the GC for every database in that city, not only the shared one:
+
+```toml
+# city.toml
+[[orders.overrides]]
+name = "mol-dog-compactor"
+enabled = false
+```
+
+A city that reaches the database only as an external endpoint on a
+non-loopback host needs no change; its compactor already skips it. This does
+not cover the city whose own managed server holds the database, which compacts
+it whatever host name the others use.
+
+### A non-loopback endpoint grows without bound
+
+For an external endpoint on a non-loopback host, `gc dolt compact` logs a
+`compact: GC_DOLT_HOST=<host> is not a local ... — skip` line and exits 0
+without connecting, so the order run reports success. `gc doctor`'s
+`dolt-noms-size` check also skips external endpoints. Nothing warns you while
+the history grows.
+
+Every bd write is a Dolt commit, and garbage collection cannot reclaim history
+that is still reachable. In a 2,002-commit replay of the `bd compact` squash,
+recorded in [#7993](https://github.com/gastownhall/gascity/pull/7993), a full
+GC left the database at 4,952 KB while the old history was still reachable,
+and at 548 KB once that history was squashed. Turning on `[maintenance.dolt]`
+does not shorten history either. Automatic compaction for shared and
+cloud-hosted databases is tracked in
+[#7896](https://github.com/gastownhall/gascity/issues/7896).
+
+### Bound history on a shared or non-local database by hand
+
+`bd compact` squashes commits older than a retention window into one commit
+and keeps the recent ones. It rebuilds the branch from a snapshot of the log
+and then hard-resets `main` to the result, with no protection against
+concurrent writers. A write that lands while it runs is lost, so every writer
+must be stopped first.
+
+This needs bd 1.3.0 or newer; check with `gc bd version`. Older bd follows the
+squash with a generational GC only, which reclaims little or no disk space.
+
+1. Agree on a retention window (`<N>` days) with every city that writes to the
+   database.
+2. Run `gc stop` in every city that shares the database, and close any other
+   `bd` or `dolt sql` client connected to it.
+3. Work from the city whose own Dolt server holds the database, or from any of
+   them if no city manages that server. Make sure the server is up before
+   step 4. How depends on who runs it:
+
+   - **That city's Gas City–managed server**: `gc stop` stopped it, and
+     `gc bd` does not start it. Run `gc dolt restart` in that city;
+     `gc dolt start` cannot find a stopped server's port. Do not run
+     `gc start` before step 6: it also restarts the city's agents and orders.
+   - **That city's bd-owned proxied store**: start nothing. bd starts the
+     proxy and its Dolt server on the first `gc bd` command in step 4. Do not
+     run `gc dolt start`, which only prints the proxied no-op line, or
+     `bd dolt start`, which bd 1.3.1 and later refuse in proxied mode.
+   - **A server no city manages** (a shared host or a cloud-hosted Dolt
+     server): `gc stop` did not stop it. If it is down, start it with whatever
+     runs it. Do not run `gc dolt start`; it does not start that server.
+4. Preview, delete the `gc-compact-base` tag if the database has one, then
+   compact. Name the store explicitly so `gc bd` does not pick one from your
+   working directory: `--rig <rig>` for a rig's store, or `--city <city-path>`
+   for the city's own store.
+
+   ```bash
+   gc bd --rig <rig> compact --days <N> --dry-run
+   gc bd --rig <rig> sql "SELECT tag_name FROM dolt_tags"
+   gc bd --rig <rig> sql "CALL DOLT_TAG('-d', 'gc-compact-base')"  # only if listed
+   gc bd --rig <rig> compact --days <N> --force
+   ```
+
+5. Check that the space came back. The `--force` run should print
+   `Running full Dolt GC` and no `dolt gc after compact failed` warning. When
+   bd measures the store, it also prints `Store: <before> → <after>`; the size
+   should have dropped. If the GC failed, run it again:
+
+   ```bash
+   gc bd --rig <rig> sql "CALL DOLT_GC('--full')"
+   ```
+
+   The server's read timeout can cancel this GC too. If it does and you can
+   reach the database's files, follow the
+   [Recovery Procedure](#recovery-procedure) with
+   `dolt gc --full --archive-level=1` as step 3.
+6. Restart every city with `gc start`.
+
+`bd compact` squashes everything older than the window, including history from
+before the `gc-compact-base` watermark. A tag left on a squashed commit keeps
+that commit and all history before it reachable, so the GC cannot reclaim it
+(bd warns that a tag still anchors old history). A later `gc dolt compact` also
+refuses to flatten the database, because the tag is no longer an ancestor of
+`HEAD`. Once the tag is deleted, the next compactor run that sees the database
+sets it again by the first-sight rule.
+
+`bd compact` does not push. If the database has a Dolt remote, the remote keeps
+the full history, the local branch has diverged from it, and each fetch brings
+the old history back into the local store. Announce a compaction window to
+every clone, force-push the rewritten branch, and have every other clone
+re-clone or hard-reset.
+
 ## Expected Outcome
 
 DoltHub's archive format typically delivers ~30% compression on top of
@@ -174,14 +455,20 @@ If GC finishes but the size barely moves, the chunks are nearly all live
   managed-Dolt floor; newer releases ship improved auto-GC heuristics and
   default archive compression.
 - **Let the dolt pack's `mol-dog-compactor` order run continuously.**
-  It ships embedded in the dolt pack and runs `gc dolt compact` once a
-  managed database crosses the commit threshold. Compaction fetches the
-  configured remote, flattens live history, runs `CALL DOLT_GC('--full')`,
-  and pushes the rewritten main branch back upstream. Dolt 1.86.x does not
+  It ships embedded in the dolt pack and runs `gc dolt compact` every two
+  hours. A database without remotes is flattened once the commits after its
+  `gc-compact-base` watermark cross the threshold, and then gets
+  `CALL DOLT_GC('--full')`. A database with remotes gets a bare
+  `CALL DOLT_GC()` and is never flattened (see **History protection** above).
+  Under the `GC_DOLT_COMPACT_ALLOW_FEDERATED=1` opt-in, compaction fetches the
+  remote, flattens, and force-pushes the rewritten branch. Dolt does not
   support an atomic `DOLT_PUSH('--force-with-lease', ...)`, so the script
-  re-fetches and compares the remote head immediately before its force push.
-  That check prevents known drift but cannot eliminate a remote write in the
-  small fetch-to-push window.
+  fetches again and compares the remote head immediately before its force
+  push. That check catches known drift, but a remote write can still land in
+  the short window between fetch and push. The order does nothing for a
+  bd-owned proxied store or an external endpoint on a non-loopback host, and a
+  database that several cities share needs care (see **Shared and non-local
+  databases** above).
 - **Mind `orders.max_timeout` if you set one.** The compactor order asks
   for a 24-hour timeout to accommodate serialized full-GC runs on large
   stores. A city-level `orders.max_timeout` below 24h will cap the
@@ -206,20 +493,38 @@ should treat these strings as the current vocabulary:
 | `post-flatten row count decreased` | A table lost rows after flatten. |
 | `post-flatten row count probe failed` | The post-flatten row-count query failed or returned a non-number. |
 | `post-flatten table value hash probe failed` | A post-flatten table hash query failed or returned empty. |
-| `post-flatten table value hash changed with row-count increase` | A table gained rows and its value hash changed. |
-| `post-flatten table value hash changed without row-count increase` | A table's value hash changed without a row-count gain. |
+| `post-flatten table value hash changed with row-count increase` | A table gained rows and its value hash changed. *(auto-clearable — see below)* |
+| `post-flatten table value hash changed without row-count increase` | A table's value hash changed without a row-count gain. *(auto-clearable — see below)* |
 | `post-flatten table list changed` | A table appeared or an invalid table name was observed after preflight. |
 | `post-flatten table list probe failed` | The post-flatten `information_schema.tables` query failed. |
 | `post-flatten value hash probe failed` | The database hash query failed after flatten. |
 | `post-flatten value hash probe returned empty value` | The database hash query returned an empty value after flatten. |
-| `post-flatten value hash changed with row-count increase` | The database hash changed after at least one stable-table row-count gain. |
-| `post-flatten value hash changed without row-count increase` | The database hash changed without a row-count gain. |
+| `post-flatten value hash changed with row-count increase` | The database hash changed after at least one stable-table row-count gain. *(auto-clearable — see below)* |
+| `post-flatten value hash changed without row-count increase` | The database hash changed without a row-count gain. *(auto-clearable — see below)* |
+
+Four of these reasons are known writer-race false positives and are
+**auto-clearable**. On its next scheduled run, `gc dolt compact`'s flatten
+path re-proves content preservation with a fresh
+`DOLT_DIFF_STAT(<marker flatten_preflight_head>, <current HEAD>)`: every
+drifted table must report `rows_deleted=0` and `rows_modified=0`, and the
+drift must stay confined to that proved set. On success compact removes the
+marker, emits the usual alert and event, and continues through flatten and
+full GC in the same cycle. Any probe failure, deleted or modified row, drift
+outside the proved set, or any other reason keeps the marker and blocks GC.
+You do not need to clear these by hand — check the compactor log first.
 
 Quarantine markers also carry structured evidence. New markers include the
 database name, the preflight/flatten/post-verify HEADs, preflight and
 postflight database value hashes when available, `integrity_table_drift` for
 table-level row/hash mismatches, `database_value_hash_drift` for aggregate hash
 drift, and `decision=preserve_marker_manual_review_required`.
+
+Alert-cadence bookkeeping is deliberately separate from that evidence. The
+compactor stores `seen_count`, `notify_count`, and last-notified fields under
+`.gc/runtime/packs/dolt/compact-notify-state/<marker-kind>/<database>`; repeated
+checks must not rewrite the quarantine marker. The sidecar is operational
+state, not integrity evidence. A changed reason or a replacement marker alerts
+immediately, while an unchanged marker follows the bounded reminder cadence.
 
 Safe marker-clear procedure:
 
@@ -239,10 +544,12 @@ Safe marker-clear procedure:
    marker returns or health checks fail, preserve the marker and escalate with
    the marker contents and command output.
 
-`gc dolt compact` and `gc dolt compact --gc-only` refuse databases with
-quarantine markers. The refusal output repeats the marker path, reason, key
-evidence fields, and the clear/retry command so operators have the next action
-without opening this runbook first.
+`gc dolt compact --gc-only` and the bare-GC path refuse databases with
+quarantine markers unconditionally. The scheduled `gc dolt compact` flatten
+path also refuses, except for the four auto-clearable reasons above, which it
+may clear on its own after proving content preservation. The refusal output
+repeats the marker path, reason, key evidence fields, and the clear/retry
+command so operators have the next action without opening this runbook first.
 
 ## When to Escalate
 

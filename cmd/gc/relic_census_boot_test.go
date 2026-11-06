@@ -14,6 +14,7 @@ package main
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -34,7 +35,7 @@ func openSplitBindingRoutes(t *testing.T) *storageRoutes {
 	if err != nil {
 		t.Fatalf("resolving the storage plan for a converged split city: %v", err)
 	}
-	routes, err := openStorageRoutes(plan, mustResolveInfraTarget(t, root, cfg))
+	routes, err := openStorageRoutes(plan, mustResolveInfraTarget(t, root, cfg), cfg, root, nil)
 	if err != nil {
 		t.Fatalf("openStorageRoutes: %v", err)
 	}
@@ -123,6 +124,77 @@ func TestBootCensusKeepsTheProbeForAMigratedBead(t *testing.T) {
 	}
 }
 
+// TestBootCensusIsLiveAndLeavesNothingOnDisk pins the shape of the census
+// itself: it is computed from the binding, per process, and remembered only in
+// the routes value the process already holds.
+//
+// The read is not free — it covers the binding's whole history, and a binding
+// that cannot answer the verdict itself is listed for it at 97ms per 10k rows
+// (internal/storeref/relic_census_bench_test.go) — and the obvious way to stop
+// paying it per process is a note on disk. That note would be a status
+// file: it goes stale the instant an operator rebuilds or re-points a binding,
+// nothing clears it, and a `gc` that trusts it retires or keeps a probe on a
+// verdict no store agrees with. AGENTS.md forbids exactly that, so the answer is
+// re-derived, and this row is what a future memo has to argue with.
+//
+// A second, independent open of the SAME city must reach the same verdict from
+// the store alone, and the city directory must gain no census artifact.
+func TestBootCensusIsLiveAndLeavesNothingOnDisk(t *testing.T) {
+	root := t.TempDir()
+	cfg := infraSplitConfig(filepath.Join(root, "store"))
+	plan, err := resolveCityStoragePlan(root, cfg)
+	if err != nil {
+		t.Fatalf("resolving the storage plan for a converged split city: %v", err)
+	}
+	target := mustResolveInfraTarget(t, root, cfg)
+
+	openAndCensus := func() bool {
+		routes, err := openStorageRoutes(plan, target, cfg, root, nil)
+		if err != nil {
+			t.Fatalf("openStorageRoutes: %v", err)
+		}
+		defer func() { _ = routes.close() }()
+		censusBindingRelics(routes)
+		return soleBinding(t, routes).HasLegacyResidents
+	}
+
+	if first := openAndCensus(); first {
+		t.Fatalf("a binding with nothing carried across reported relics = %v", first)
+	}
+
+	store, err := openStorageRoutes(plan, target, cfg, root, nil)
+	if err != nil {
+		t.Fatalf("openStorageRoutes: %v", err)
+	}
+	graph, ok := store.storeFor(coordclass.ClassGraph)
+	if !ok {
+		t.Fatal("the split city relocated no graph store")
+	}
+	creator, ok := graph.(beads.ForeignIDCreator)
+	if !ok {
+		t.Fatalf("%T cannot create with a foreign id, so it cannot hold a bead the migration carried across", graph)
+	}
+	if _, err := creator.CreateWithForeignID(beads.Bead{ID: "ga-relic", Title: "carried across", Type: "task"}); err != nil {
+		t.Fatalf("seeding the relic the way `gc storage migrate` does: %v", err)
+	}
+	if err := store.close(); err != nil {
+		t.Fatalf("closing the seeding handle: %v", err)
+	}
+
+	if second := openAndCensus(); !second {
+		t.Fatal("a fresh open censused the binding clean after a relic was carried into it; the verdict is not being read from the store")
+	}
+
+	for _, name := range []string{
+		"storage-relic-census.json",
+		"relic-census.json",
+	} {
+		if _, err := os.Stat(filepath.Join(root, ".gc", name)); err == nil {
+			t.Errorf("the census wrote %s; a remembered verdict is a status file and goes stale the moment a binding is rebuilt", name)
+		}
+	}
+}
+
 // The ordering guard. C5 landing before C4's pessimistic default, or a plane
 // building bindings from routes the boot never censused, must not retire
 // anything: an unasked question is not a clean answer.
@@ -189,8 +261,8 @@ func TestBootGateTakesTheCensus(t *testing.T) {
 // The same gate, on the city shape that actually shipped: one bead carried
 // across under its original work id. The boot must observe it and keep probing.
 func TestBootGateKeepsTheProbeForACityThatMigratedWork(t *testing.T) {
-	cityPath, cfg, source, _ := convergedInfraCity(t)
-	carried := infraStoreFingerprint(t, source)
+	cityPath, cfg, _, target := convergedInfraCity(t)
+	carried := manifestIDs(t, target)
 	if len(carried) == 0 {
 		t.Fatal("the converged fixture migrated nothing, so this row cannot distinguish an observed relic from the pessimistic default")
 	}
@@ -225,8 +297,8 @@ func TestBootGateKeepsTheProbeForACityThatMigratedWork(t *testing.T) {
 // bug lived in the gap between the fixtures that seed OPEN relics and the ones
 // that hold none at all.
 func TestBootCensusKeepsTheProbeForAClosedRelic(t *testing.T) {
-	cityPath, cfg, source, _ := convergedInfraCity(t)
-	carried := infraStoreFingerprint(t, source)
+	cityPath, cfg, _, target := convergedInfraCity(t)
+	carried := manifestIDs(t, target)
 	if len(carried) != 1 {
 		t.Fatalf("the converged fixture carried %d beads across, want exactly 1 so closing it empties the OPEN population outright", len(carried))
 	}
@@ -266,8 +338,8 @@ func TestBootCensusKeepsTheProbeForAClosedRelic(t *testing.T) {
 // back at the open list is the .19 bug. This row holds both ends apart on one
 // city at one moment.
 func TestClosingTheLastRelicDrainsTheCountAndKeepsTheProbe(t *testing.T) {
-	cityPath, cfg, source, _ := convergedInfraCity(t)
-	carried := infraStoreFingerprint(t, source)
+	cityPath, cfg, _, target := convergedInfraCity(t)
+	carried := manifestIDs(t, target)
 	if len(carried) != 1 {
 		t.Fatalf("the converged fixture carried %d beads across, want exactly 1", len(carried))
 	}
@@ -303,8 +375,8 @@ func TestClosingTheLastRelicDrainsTheCountAndKeepsTheProbe(t *testing.T) {
 // for weeks looks exactly like one that retired it, and there is nothing to
 // point at when asking why every read costs two.
 func TestStorageStatusCountsTheOpenRelics(t *testing.T) {
-	cityPath, cfg, source, _ := convergedInfraCity(t)
-	carried := infraStoreFingerprint(t, source)
+	cityPath, cfg, _, target := convergedInfraCity(t)
+	carried := manifestIDs(t, target)
 	if len(carried) != 1 {
 		t.Fatalf("the converged fixture carried %d beads across, want exactly 1 so the printed count is unambiguous", len(carried))
 	}
