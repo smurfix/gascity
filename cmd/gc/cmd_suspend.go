@@ -246,35 +246,21 @@ func isAgentEffectivelySuspended(cfg *config.City, a *config.Agent) bool {
 // agent awake, so a suspended rig never quiesced them: it drained and re-woke
 // each tick. Keeping the two gates on the same resolver closes that gap.
 func isAgentEffectivelySuspendedWith(cfg *config.City, cityPath string, a *config.Agent, st suspensionstate.State) bool {
-	_, _, suspended := agentSuspensionCauseWith(cfg, cityPath, a, st)
-	return suspended
-}
-
-func agentSuspensionCauseWith(cfg *config.City, cityPath string, a *config.Agent, st suspensionstate.State) (scope, name string, suspended bool) {
 	if effectiveCitySuspended(cfg, st) {
-		return "city", "", true
-	}
-	if a == nil {
-		return "", "", false
+		return true
 	}
 	if a.Suspended {
-		return "agent", a.QualifiedName(), true
-	}
-	if cfg == nil {
-		return "", "", false
+		return true
 	}
 	rigName := configuredRigName(cityPath, a, cfg.Rigs)
 	if rigName == "" {
-		return "", "", false
+		return false
 	}
 	for i := range cfg.Rigs {
 		if cfg.Rigs[i].Name != rigName {
 			continue
 		}
-		if suspensionstate.EffectiveRigSuspended(st, cfg.Rigs[i].Name, cfg.Rigs[i].EffectiveSuspendedOnStart()) {
-			return "rig", rigName, true
-		}
-		return "", "", false
+		return suspensionstate.EffectiveRigSuspended(st, cfg.Rigs[i].Name, cfg.Rigs[i].EffectiveSuspendedOnStart())
 	}
-	return "", "", false
+	return false
 }

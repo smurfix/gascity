@@ -17,7 +17,6 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/configedit"
 	"github.com/gastownhall/gascity/internal/fsys"
-	"github.com/gastownhall/gascity/internal/suspensionstate"
 	"github.com/spf13/cobra"
 )
 
@@ -485,7 +484,7 @@ have moved to "gc session" and "gc runtime".`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(_ *cobra.Command, args []string) error {
 			if len(args) == 0 {
-				fmt.Fprintln(stderr, "gc agent: missing subcommand (add, list, suspend, resume)") //nolint:errcheck // best-effort stderr
+				fmt.Fprintln(stderr, "gc agent: missing subcommand (add, is-foreign, list, suspend, resume)") //nolint:errcheck // best-effort stderr
 			} else {
 				fmt.Fprintf(stderr, "gc agent: unknown subcommand %q\n", args[0]) //nolint:errcheck // best-effort stderr
 			}
@@ -494,6 +493,7 @@ have moved to "gc session" and "gc runtime".`,
 	}
 	cmd.AddCommand(
 		newAgentAddCmd(stdout, stderr),
+		newAgentIsForeignCmd(stdout, stderr),
 		newAgentListCmd(stdout, stderr),
 		newAgentResumeCmd(stdout, stderr),
 		newAgentSuspendCmd(stdout, stderr),
@@ -562,12 +562,7 @@ func doAgentList(fs fsys.FS, cityPath string, jsonOutput bool, stdout, stderr io
 		fmt.Fprintf(stderr, "gc agent list: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	st, err := loadSuspensionState(fs, cityPath)
-	if err != nil {
-		fmt.Fprintf(stderr, "gc agent list: loading suspension state: %v\n", err) //nolint:errcheck
-		return 1
-	}
-	items := agentListItems(cfg, cityQueryTopology(cityPath, cfg), cityPath, st)
+	items := agentListItems(cfg, cityQueryTopology(cityPath, cfg))
 	if jsonOutput {
 		if err := writeCLIJSONLine(stdout, AgentListJSON{
 			SchemaVersion: "1",
@@ -592,7 +587,7 @@ func doAgentList(fs fsys.FS, cityPath string, jsonOutput bool, stdout, stderr io
 	return 0
 }
 
-func agentListItems(cfg *config.City, topo config.QueryTopology, cityPath string, st suspensionstate.State) []AgentListItem {
+func agentListItems(cfg *config.City, topo config.QueryTopology) []AgentListItem {
 	if cfg == nil {
 		return nil
 	}
@@ -607,7 +602,7 @@ func agentListItems(cfg *config.City, topo config.QueryTopology, cityPath string
 			WorkDir:              a.WorkDir,
 			Provider:             a.Provider,
 			Session:              a.Session,
-			Suspended:            isAgentEffectivelySuspendedWith(cfg, cityPath, &a, st),
+			Suspended:            a.Suspended,
 			WorkQuery:            a.EffectiveWorkQueryFor(topo),
 			SlingQuery:           a.EffectiveSlingQuery(),
 			ConfiguredWorkQuery:  a.WorkQuery,

@@ -85,7 +85,6 @@ go_test(
         exclude = ["BUILD.bazel"],
     ),
     embed = [":productmetrics"],
-    shard_count = 2,
     deps = [
         "//internal/testenv",
     ] + select({

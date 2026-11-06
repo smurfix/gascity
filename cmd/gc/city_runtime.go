@@ -701,48 +701,12 @@ func (cr *CityRuntime) run(ctx context.Context) {
 	// Wrapped in safeTick so a panic during startup reconciliation (e.g.
 	// a transient bead-store failure triggering a downstream nil deref)
 	// does not propagate to the supervisor's panic recovery and cascade
-	// into cityRuntime.shutdown(). See issue #663. The trace cycle is
-	// ended inside the closure via defer so it's closed out on panic,
-	// ctx cancellation, or normal completion alike.
+	// into cityRuntime.shutdown(). See issue #663. startupReconcile ends
+	// its trace cycle via defer so it's closed out on panic, ctx
+	// cancellation, or normal completion alike.
 	startupComplete := false
 	if !retryStartupStep("startup", func() bool { return startupComplete }, func() {
-		cr.ensureManagedDoltPublishedForTick()
-		sessionBeads := cr.loadSessionBeadSnapshot()
-		startupTrace := cr.beginTraceCycle("startup", "initial_reconcile", sessionBeads)
-		completion := TraceCompletionAborted
-		defer func() {
-			if startupTrace != nil {
-				startupTrace.end(completion, traceRecordPayload{"phase": "startup"})
-			}
-		}()
-
-		cleanupDeadRuntimeSessionCorpses(cr.sessionsBeadStore().Store, cr.rigBeadStores(), cr.cfg, sessionBeads, cr.sessionDrains, cr.sp, clock.Real{}, cr.stderr)
-		// Reap live runtimes still bound to a closed bead (e.g. a named-session
-		// identity re-minted as a pool slot) so the name's current owner can
-		// rebind it and attach lands on the right runtime.
-		reapRuntimesBoundToClosedBeads(cr.sessionsBeadStore().Store, sessionBeads, cr.sessionDrains, cr.sp, cr.stderr)
-		if swept := sweepProcessTableOrphans(cr.sp, sessionBeads, cr.sessionsBeadStore().Store, cr.cityPath, cr.stderr); swept > 0 {
-			fmt.Fprintf(cr.stderr, "session reconciler: swept %d process-table orphan runtime(s)\n", swept) //nolint:errcheck
-		}
-		// Reap stale session beads from a previous run before building desired
-		// state, so desired state does not reference already-closed beads (#742).
-		if reapStaleSessionBeads(cr.sessionsBeadStore().Store, cr.sp, cr.sessionDrains, clock.Real{}, cr.stderr) > 0 {
-			sessionBeads = cr.loadSessionBeadSnapshot()
-		}
-		result := cr.buildDesiredState(sessionBeads, startupTrace)
-		sessionBeads = cr.loadSessionBeadSnapshot()
-		result = cr.refreshDesiredState(result, sessionBeads)
-		sessionBeads = cr.syncBeadsAndUpdateIndex(result.State, sessionBeads, nil)
-		result = cr.refreshDesiredState(result, sessionBeads)
-		if ctx.Err() != nil {
-			return
-		}
-
-		if cr.sessionDrains != nil {
-			cr.beadReconcileTick(ctx, result, sessionBeads, startupTrace, true)
-		}
-		completion = TraceCompletionCompleted
-		startupComplete = true
+		startupComplete = cr.startupReconcile(ctx)
 	}) {
 		return
 	}
@@ -912,6 +876,52 @@ func (cr *CityRuntime) run(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// startupReconcile runs the startup step, the first reconcile before the city
+// reports ready, and reports whether it completed. Its trace cycle ends on
+// every exit, panic included.
+func (cr *CityRuntime) startupReconcile(ctx context.Context) bool {
+	cr.ensureManagedDoltPublishedForTick()
+	sessionBeads := cr.loadSessionBeadSnapshot()
+	startupTrace := cr.beginTraceCycle("startup", "initial_reconcile", sessionBeads)
+	completion := TraceCompletionAborted
+	defer func() {
+		if startupTrace != nil {
+			startupTrace.end(completion, traceRecordPayload{"phase": "startup"})
+		}
+	}()
+	// The sweeps' closes, the demand build and the reconcile share one seat
+	// work index (seat_work.go), as a tick's session phases do.
+	defer installSeatWorkIndex(cr.cityPath, cr.cfg, cr.sessionsBeadStore().Store, cr.rigBeadStores())() // residency:allow — handed to assignedWorkSweepPlan, which plans the legs
+
+	cleanupDeadRuntimeSessionCorpses(cr.cityPath, cr.sessionsBeadStore().Store, cr.rigBeadStores(), cr.cfg, sessionBeads, cr.sessionDrains, cr.sp, clock.Real{}, cr.stderr)
+	// Reap live runtimes still bound to a closed bead (e.g. a named-session
+	// identity re-minted as a pool slot) so the name's current owner can
+	// rebind it and attach lands on the right runtime.
+	reapRuntimesBoundToClosedBeads(cr.sessionsBeadStore().Store, sessionBeads, cr.sessionDrains, cr.sp, cr.stderr)
+	if swept := sweepProcessTableOrphans(cr.sp, sessionBeads, cr.sessionsBeadStore().Store, cr.cityPath, cr.stderr); swept > 0 {
+		fmt.Fprintf(cr.stderr, "session reconciler: swept %d process-table orphan runtime(s)\n", swept) //nolint:errcheck
+	}
+	// Reap stale session beads from a previous run before building desired
+	// state, so desired state does not reference already-closed beads (#742).
+	if reapStaleSessionBeads(cr.cityPath, cr.sessionsBeadStore().Store, cr.sp, cr.sessionDrains, clock.Real{}, cr.stderr) > 0 {
+		sessionBeads = cr.loadSessionBeadSnapshot()
+	}
+	result := cr.buildDesiredState(sessionBeads, startupTrace)
+	sessionBeads = cr.loadSessionBeadSnapshot()
+	result = cr.refreshDesiredState(result, sessionBeads)
+	sessionBeads = cr.syncBeadsAndUpdateIndex(result.State, sessionBeads, nil)
+	result = cr.refreshDesiredState(result, sessionBeads)
+	if ctx.Err() != nil {
+		return false
+	}
+
+	if cr.sessionDrains != nil {
+		cr.beadReconcileTick(ctx, result, sessionBeads, startupTrace, true)
+	}
+	completion = TraceCompletionCompleted
+	return true
 }
 
 // safeTick runs fn with panic recovery. A panic inside fn is logged to
@@ -1274,6 +1284,11 @@ func (cr *CityRuntime) tick(
 
 	// Session-management phases: snapshot, corpse sweeps, drain finalization,
 	// demand/desired state, bead-driven reconcile.
+	//
+	// The session phases share one seat work index per tick (seat_work.go),
+	// installed here, after the config reload, so it reads this tick's legs.
+	// The reconcile pass finds it installed and keeps it.
+	defer installSeatWorkIndex(cr.cityPath, cr.cfg, cr.sessionsBeadStore().Store, cr.rigBeadStores())() // residency:allow — handed to assignedWorkSweepPlan, which plans the legs
 	phaseStart = time.Now()
 	sessionBeads := cr.loadSessionBeadSnapshot()
 	recordPhase(TraceSiteSessionSnapshot, "load_session_snapshot.initial", phaseStart, traceSessionSnapshotFields(sessionBeads))
@@ -1291,7 +1306,7 @@ func (cr *CityRuntime) tick(
 	// Reap open session beads whose tmux session is dead before loading demand
 	// so stale names cannot block desired-state computation (#742).
 	phaseStart = time.Now()
-	cleanupDeadRuntimeSessionCorpses(cr.sessionsBeadStore().Store, cr.rigBeadStores(), cr.cfg, sessionBeads, cr.sessionDrains, cr.sp, clock.Real{}, cr.stderr)
+	cleanupDeadRuntimeSessionCorpses(cr.cityPath, cr.sessionsBeadStore().Store, cr.rigBeadStores(), cr.cfg, sessionBeads, cr.sessionDrains, cr.sp, clock.Real{}, cr.stderr)
 	recordPhase(TraceSiteControllerTickPhase, "cleanup_dead_runtime_session_corpses", phaseStart, nil)
 	// Reap live runtimes still bound to a closed bead (e.g. a named-session
 	// identity re-minted as a pool slot) so the name's current owner can rebind
@@ -1306,7 +1321,7 @@ func (cr *CityRuntime) tick(
 	}
 	recordPhase(TraceSiteControllerTickPhase, "sweep_process_table_orphans", phaseStart, map[string]any{"reaped": swept})
 	phaseStart = time.Now()
-	reaped := reapStaleSessionBeads(cr.sessionsBeadStore().Store, cr.sp, cr.sessionDrains, clock.Real{}, cr.stderr)
+	reaped := reapStaleSessionBeads(cr.cityPath, cr.sessionsBeadStore().Store, cr.sp, cr.sessionDrains, clock.Real{}, cr.stderr)
 	recordPhase(TraceSiteControllerTickPhase, "reap_stale_session_beads", phaseStart, map[string]any{"reaped": reaped})
 	if reaped > 0 {
 		phaseStart = time.Now()
@@ -1449,10 +1464,12 @@ func (cr *CityRuntime) tick(
 	// Wisp GC: purge expired closed molecules. The molecule/wisp/workflow purge
 	// arm routes through the typed graph-class store; the read-message retention
 	// arm through the typed messaging-class store. Both collapse to the city store
-	// today, so the GC is byte-identical.
+	// today, so the GC is byte-identical. The closed session purge arm gets the
+	// sessions class only when it is relocated onto a SQLite infra ledger; on an
+	// unsplit city it gets nothing and never touches the work store.
 	if graphStore := cr.graphBeadStore(); cr.wg != nil && graphStore.Store != nil && cr.wg.shouldRun(time.Now()) {
 		phaseStart = time.Now()
-		purged, gcErr := cr.wg.runGC(graphStore, cr.mailBeadStore(), time.Now())
+		purged, gcErr := cr.wg.runGC(graphStore, cr.infraSessionLedger(), cr.mailBeadStore(), time.Now())
 		recordPhase(TraceSiteControllerTickPhase, "wisp_gc", phaseStart, map[string]any{"purged": purged})
 		if gcErr != nil {
 			for _, line := range strings.Split(gcErr.Error(), "\n") {
@@ -3307,7 +3324,7 @@ func sweepUndesiredPoolSessionBeads(
 		// front door.
 		candidates = append(candidates, info)
 	}
-	return len(GCSweepSessionBeads(cityPath, store.Store, rigStores, candidates))
+	return len(GCSweepSessionBeads(cityPath, cfg, store.Store, rigStores, candidates))
 }
 
 func poolSessionBeadRuntimeRunning(bead beads.Bead, sp runtime.Provider, processNames []string) (bool, error) {
@@ -4006,9 +4023,7 @@ type rigStoreOpenFailure struct {
 // rig is unmounted is worse than running degraded, and the controller has an
 // operator-visible log to say so. `gc ready` (readyRigLegStores) fails the whole
 // query: its entire output is a JSON array with nowhere to say it is short.
-//
-// open is how each rig store is opened; see rigStoreOpener.
-func openStandaloneRigStores(cfg *config.City, cityPath string, open rigStoreOpener) (map[string]beads.Store, []rigStoreOpenFailure) {
+func openStandaloneRigStores(cfg *config.City, cityPath string) (map[string]beads.Store, []rigStoreOpenFailure) {
 	if cfg == nil || len(cfg.Rigs) == 0 {
 		return nil, nil
 	}
@@ -4023,7 +4038,7 @@ func openStandaloneRigStores(cfg *config.City, cityPath string, open rigStoreOpe
 		if strings.TrimSpace(rig.Path) == "" {
 			continue
 		}
-		store, err := open(rig.Path, cityPath)
+		store, err := openStoreAtForCity(rig.Path, cityPath)
 		if err != nil {
 			failures = append(failures, rigStoreOpenFailure{rig: rig.Name, err: err})
 			continue
@@ -4036,50 +4051,8 @@ func openStandaloneRigStores(cfg *config.City, cityPath string, open rigStoreOpe
 	return stores, failures
 }
 
-// rigStoreOpener opens the bead store of one rig of the city at cityPath.
-type rigStoreOpener func(rigPath, cityPath string) (beads.Store, error)
-
-// oneShotRigStoreOpener opens each rig store against the supplied cfg instead
-// of reloading the city config inside every open. Only for short-lived
-// processes whose cfg was loaded by this same invocation (same scoping as
-// ensureBuiltinRuntimeAssetsForSuppliedConfig): a long-lived caller's cfg can
-// be stale relative to disk, and the controller keeps its reload-per-open.
-// That freshness is a caller convention, not something this function can
-// check. A nil cfg is not an error: each open falls back to loading the city
-// config itself, exactly like openStoreAtForCity.
-func oneShotRigStoreOpener(cfg *config.City) rigStoreOpener {
-	return func(rigPath, cityPath string) (beads.Store, error) {
-		return openOneShotStoreAtForCityWithConfig(rigPath, cityPath, cfg)
-	}
-}
-
-// buildStandaloneRigStores is the controller's rig-store opener: it warns and
-// continues past rigs it cannot open, and every open re-resolves the city
-// config from disk.
 func buildStandaloneRigStores(cfg *config.City, cityPath string, stderr io.Writer) map[string]beads.Store {
-	stores, failures := openStandaloneRigStores(cfg, cityPath, openStoreAtForCity)
-	return reportStandaloneRigStoreFailures(stores, failures, stderr)
-}
-
-// buildStandaloneRigStoresWithConfig is buildStandaloneRigStores for
-// short-lived (one-shot CLI) processes only: the rig opens reuse cfg, which
-// must have been freshly loaded by this invocation, instead of reloading the
-// whole city config once per bound rig. See oneShotRigStoreOpener.
-//
-// residency:allow — the one-shot twin of buildStandaloneRigStores: it walks the
-// same cfg.Rigs through the same openStandaloneRigStores enumeration and differs
-// only in the opener it hands that walk, so it adds no store-enumeration logic.
-func buildStandaloneRigStoresWithConfig(cfg *config.City, cityPath string, stderr io.Writer) map[string]beads.Store {
-	stores, failures := openStandaloneRigStores(cfg, cityPath, oneShotRigStoreOpener(cfg))
-	return reportStandaloneRigStoreFailures(stores, failures, stderr)
-}
-
-// reportStandaloneRigStoreFailures prints the supervisor warning for each rig
-// the open walk could not open and returns the stores it did open.
-//
-// residency:allow — pass-through of the map openStandaloneRigStores already
-// built; it opens no store and consults no binding, namespace or leg order.
-func reportStandaloneRigStoreFailures(stores map[string]beads.Store, failures []rigStoreOpenFailure, stderr io.Writer) map[string]beads.Store {
+	stores, failures := openStandaloneRigStores(cfg, cityPath)
 	for _, f := range failures {
 		fmt.Fprintf(stderr, "gc supervisor: rig bead store %q: %v\n", f.rig, f.err) //nolint:errcheck // best-effort stderr
 	}

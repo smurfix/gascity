@@ -1611,6 +1611,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	// take the unwrapped store. It is the same underlying store value, so
 	// behavior is unchanged.
 	store := sessStore.Store
+	// The tick's seat-work questions (does this seat still hold work?) answer
+	// from one read of every work leg, made on the first question (seat_work.go).
+	defer installSeatWorkIndex(cityPath, cfg, store, rigStores)()
 	// The typed session front door is constructed once at this reconciler root
 	// and threaded to the session-only leaves it calls (heal, drift deferral,
 	// circuit metadata, rate-limit/wake-failure/churn accounting, lease clears,
@@ -1896,6 +1899,19 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// transient spec-enumeration collapse.
 		if desired {
 			dt.clearSuspendDeferral(id)
+		}
+
+		// A `gc session kill` is mid-teardown: it recorded the asleep intent
+		// before stopping the runtime and owns the row until it lifts the fence.
+		// Healing the still-dying runtime back to awake, restarting it, or
+		// closing it here would re-open the race the fence exists to close. The
+		// fence clears as soon as the Stop returns (or ages out if the CLI died
+		// mid-kill), and the next tick applies the ordinary lifecycle rules.
+		if sessionpkg.IsKillPendingInfo(info, clk.Now()) {
+			if shadowTick != nil {
+				shadowTick.markSkip(id, skipEarlyContinue)
+			}
+			continue
 		}
 
 		if handled, result := reconcileDrainAckStopPending(cityPath, cfg, sp, store, rigStores, info, tp, desired, dops, dt, asyncStopTracker, clk, rec, stderr); handled {
@@ -2572,7 +2588,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						if rn := config.NamedSessionRuntimeName(cityName, cfg.Workspace, identity); rn != "" && rn != identity {
 							preserve = append(preserve, rn)
 						}
-						if closeBeadPreservingAssignees(store, id, reason, preserve, clk.Now().UTC(), stderr) {
+						if closeBeadPreservingAssignees(store, workLegs{cityPath, cfg, rigStores}, id, reason, preserve, clk.Now().UTC(), stderr) {
 							tick.markClosed(id)
 							fmt.Fprintf(stdout, "Recycled dead named-session phantom '%s' (squats configured identity %q; process gone)\n", name, identity) //nolint:errcheck
 							if trace != nil {
@@ -2595,7 +2611,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						//
 						// Restricted to "orphaned": a "suspended" seat is configured and
 						// merely scaled down, so its work stays put for its return.
-						if released := releaseConfirmedOrphanSessionWork(cfg, store, rigStores, assignedWorkBeads, orphanReleaseStores, infoByID[id]); len(released) > 0 {
+						if released := releaseConfirmedOrphanSessionWork(cfg, censusWorkLeg(cityPath, store), rigStores, assignedWorkBeads, orphanReleaseStores, infoByID[id]); len(released) > 0 {
 							emitDeadAssigneeReopenedEvents(rec, assignedWorkBeads, released, clk.Now().UTC())
 							closed = closeSessionBeadIfReachableStoreUnassigned(cityPath, cfg, store, rigStores, infoByID[id], reason, clk.Now().UTC(), stderr, false)
 						}
@@ -2794,31 +2810,6 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							})
 						}
 						continue
-					}
-					if alive && reconcilerOwnedAck && ackReason == idleRespawnDrainReason {
-						unsafe, unsafeReason, unsafeErr := idleRespawnAckUnsafeToStop(
-							cityPath, cfg, store, rigStores, infoByID[id], sp, dt, name,
-						)
-						if unsafe {
-							if unsafeErr != nil {
-								fmt.Fprintf(stderr, "session reconciler: canceling idle-respawn stop for %s after revalidation failure: %v\n", name, unsafeErr) //nolint:errcheck
-							}
-							_ = clearReconcilerDrainAckMetadata(sp, name)
-							_ = dops.clearDrain(name)
-							if dt != nil {
-								dt.clearIdleProbe(id)
-								dt.remove(id)
-							}
-							telemetry.RecordDrainTransition(context.Background(), name, ackReason, "cancel")
-							if trace != nil {
-								fields := traceRecordPayload{"revalidation_reason": unsafeReason}
-								if unsafeErr != nil {
-									fields["error"] = unsafeErr.Error()
-								}
-								trace.RecordDecision(TraceSiteReconcilerDrainAck, TraceReasonCode(ackReason), TraceOutcomeCancelReconcilerAck, tp.TemplateName, name, fields)
-							}
-							continue
-						}
 					}
 					if reconcilerOwnedAck && assignedWorkDrainReasonCancelable(ackReason) {
 						hasAssignedWork, assignedErr := sessionHasAwakeAssignedWorkForReachableStore(cityPath, cfg, store, rigStores, infoByID[id])
@@ -3888,6 +3879,15 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					reason, outcome := timerTraceCodes(dec)
 					trace.RecordDecision(TraceSiteReconcilerIdleTimeout, reason, outcome, tp.TemplateName, name, nil)
 				}
+				if dec.TraceReason != string(TraceReasonAssignedWorkExhausted) {
+					// A claim made since the tick's read (the gather above read the
+					// index) defers the kill, as a claim the gather saw would have.
+					late, err := lateSeatWork(workLegs{cityPath, cfg, rigStores}, store, sessionAssignmentIdentifiersForConfigInfo(infoByID[id], cfg), []string{"in_progress"}, nil)
+					if err != nil || len(late) > 0 {
+						fmt.Fprintf(stderr, "session reconciler: idle timeout for %s deferred: work claimed since this tick's read (%v)\n", name, err) //nolint:errcheck // best-effort stderr
+						continue
+					}
+				}
 				if err := workerKillSessionTargetWithConfig("", store, sp, cfg, name); err != nil {
 					fmt.Fprintf(stderr, "session reconciler: stopping idle %s: %v\n", name, err) //nolint:errcheck // best-effort stderr
 				} else {
@@ -4047,7 +4047,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		wakeEvals[target.info.ID] = eval
 	}
 
-	idleProbeTargets := selectIdleProbeTargets(wakeTargets, wakeEvals, dt, infoByID, clk.Now())
+	idleProbeTargets := selectIdleProbeTargets(wakeTargets, wakeEvals, dt, infoByID)
 	for _, target := range wakeTargets {
 		if _, deferred := runtimeObservationErrors[infoByID[target.info.ID].SessionNameMetadata]; deferred {
 			delete(idleProbeTargets, target.info.ID)
@@ -4297,50 +4297,18 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				// recordCurrentBeadIDOnWake backstop below, which re-stamps
 				// currently_processing_bead_id to match.
 			}
-			// Stamp currently_processing_bead_id so the next divergence check has
-			// a baseline. Backfills legacy sessions that were already alive before
-			// this metadata existed and refreshes the record after the agent
-			// picks up its next bead in resume mode. Unconditional on
-			// idleAssignedWorkOnly: a resume-mode session reassigned while alive
-			// and idle-assigned-work-only would otherwise never refresh this
-			// record, so a later crash-recovery restart could re-anchor on a
-			// stale sibling bead instead of the session's actual current
-			// assignment (Finding 4/#3835 review). Idempotent —
-			// recordCurrentBeadIDOnWake no-ops when the bead ID is unchanged.
+			// Stamp currently_processing_bead_id so the next divergence
+			// check has a baseline. Backfills legacy sessions that were
+			// already alive before this metadata existed and refreshes the
+			// record after the agent picks up its next bead in resume mode.
 			if fold := recordCurrentBeadIDOnWake(target.info, sessFront, decision.AssignedWorkBeadID, stderr); fold != nil {
 				tick.apply(target.info.ID, fold)
 			}
-			beganIdleRespawn, idleRespawnFold, observationErr := beginIdleRespawnDrainIfIdle(info, eval, dt, sp, sessFront, clk)
-			tick.apply(target.info.ID, idleRespawnFold)
-			if observationErr != nil {
-				fmt.Fprintf(stderr, "session reconciler: deferring idle-respawn drain for %s after activity observation failure: %v\n", name, observationErr) //nolint:errcheck
-			}
-			if beganIdleRespawn {
-				// Idle session awake only for assigned work: drained to asleep
-				// (open bead) so resume-on-ready re-spawns it fresh to run its
-				// own ready bead. No nudge, no cancel.
-				fmt.Fprintf(stdout, "Draining session '%s': %s\n", name, idleRespawnDrainReason) //nolint:errcheck
-				if trace != nil {
-					trace.RecordDecision(TraceSiteReconcilerDrainDecision, TraceReasonCode(idleRespawnDrainReason), TraceOutcomeDrain, target.tp.TemplateName, name, nil)
-				}
-			} else if !idleAssignedWorkOnly(eval) {
-				// Session is correctly awake. Cancel any non-drift drain
-				// (handles scale-back-up: agent returns to desired set while draining).
-				// Assigned-work-only sessions are intentionally skipped here so
-				// their idle probe can run to completion (sleep-and-respawn).
-				cancelSessionDrainInfo(info, sp, dt)
-				clearCompletedIdleProbe(target.info.ID, dt)
-			}
+			// Session is correctly awake. Cancel any non-drift drain
+			// (handles scale-back-up: agent returns to desired set while draining).
+			cancelSessionDrainInfo(info, sp, dt)
+			clearCompletedIdleProbe(target.info.ID, dt)
 			if info.SleepIntent == "idle-stop-pending" {
-				// Clear unconditionally on any re-wake, including
-				// assigned-work-only sessions that skip the cancel/clear above so
-				// their idle-respawn drain/probe can run to completion: the
-				// session did new work between the mark and now, so a future
-				// idle decision must re-prove idleness via
-				// shouldBeginIdleDrainInfo rather than bypass it on this stale
-				// authorization (Finding 2/#3835 review — an unhoisted clear let
-				// reason=="idle" fall through to beginSessionDrainInfo on
-				// authorization set before the work ran).
 				// OPTIMISTIC fold (origin/main parity): main cleared sleep_intent with an
 				// error-ignored write and folded the clear UNCONDITIONALLY (tick.apply),
 				// so the local fold must survive a failed write here too. This runs on an
@@ -4521,7 +4489,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			if closeReason == "" {
 				closeReason = "drained"
 			}
-			if closeBead(store, target.info.ID, closeReason, clk.Now().UTC(), stderr) {
+			if closeBeadUnlessLateWork(store, workLegs{cityPath, cfg, rigStores}, infoByID[target.info.ID], closeReason, clk.Now().UTC(), stderr, nil) {
 				// Store-only close family: mirror the close onto the snapshot
 				// (write-returns-Info) so a later reader sees Closed=true.
 				tick.markClosed(target.info.ID)
@@ -4715,45 +4683,6 @@ func sessionHasInProgressAssignedWorkForConfig(cityPath string, cfg *config.City
 	return sessionHasAssignedWorkInStoresForStatuses(cityPath, cfg, store, rigStores, sessionAssignmentIdentifiersForConfigInfo(info, cfg), []string{"in_progress"})
 }
 
-// idleRespawnAckUnsafeToStop revalidates the two facts that can change after
-// an idle-respawn acknowledgement was published: the worker may have claimed
-// its assigned bead, or it may have resumed runtime activity. A missing
-// in-memory drain record means the controller cannot establish the activity
-// boundary that licensed the acknowledgement, so recovery fails closed.
-func idleRespawnAckUnsafeToStop(
-	cityPath string,
-	cfg *config.City,
-	store beads.Store,
-	rigStores map[string]beads.Store,
-	info sessionpkg.Info,
-	sp runtime.Provider,
-	dt *drainTracker,
-	name string,
-) (bool, string, error) {
-	holdsClaim, err := sessionHasInProgressAssignedWorkForConfig(cityPath, cfg, store, rigStores, info)
-	if err != nil {
-		return true, "claim-observation-error", err
-	}
-	if holdsClaim {
-		return true, "claimed-work", nil
-	}
-	if dt == nil {
-		return true, "missing-drain-state", nil
-	}
-	ds := dt.get(info.ID)
-	if ds == nil || ds.reason != idleRespawnDrainReason {
-		return true, "missing-drain-state", nil
-	}
-	lastActivity, err := workerSessionTargetLastActivityWithConfig(cityPath, store, sp, cfg, name)
-	if err != nil {
-		return true, "activity-observation-error", err
-	}
-	if lastActivity.After(ds.startedAt) {
-		return true, "activity-resumed", nil
-	}
-	return false, "", nil
-}
-
 // sessionHasOpenAssignedWorkForReachableStore reports whether any open or
 // in-progress work bead is assigned to the given session in the store its
 // configured agent can query and claim from.
@@ -4765,8 +4694,10 @@ func sessionHasOpenAssignedWorkForReachableStore(
 	info sessionpkg.Info,
 ) (bool, error) {
 	identifiers := sessionAssignmentIdentifiersForConfigInfo(info, cfg)
-	return assignedWorkExistsForSession(cityPath, cfg, store, rigStores, info, func(s beads.Store) (bool, error) {
-		return sessionHasOpenAssignedWorkInStoreByIdentifiers(s, identifiers)
+	return seatHasWork(cityPath, store, seatWorkQuery{ids: identifiers, statuses: seatWorkStatuses}, func() (bool, error) {
+		return assignedWorkExistsForSession(cityPath, cfg, store, rigStores, info, func(s beads.Store) (bool, error) {
+			return sessionHasOpenAssignedWorkInStoreByIdentifiers(s, identifiers)
+		})
 	})
 }
 
@@ -4831,17 +4762,18 @@ func assignedWorkExistsForSession(
 // own drain step — only the drain-ack close decision should. Use this function
 // (and closeSessionBeadIfReachableStoreUnassigned's excludeOwnDrainStep=true form)
 // ONLY from the drain-ack finalize path.
-// The identifier set here stays NARROW ({ID, session_name,
-// configured_named_identity}) deliberately. Widening it to every alias looks
-// attractive — an alias-form claim landing between a drain-ack kill and this
-// close would be stranded in_progress under a dead owner — but it collides with
-// a stronger invariant: a transient pool SLOT alias
-// ("gascity/gc.run-operator-1") is a REBINDING name, not an owner, and
-// TestAssignmentGuardsIgnoreTransientPoolSlotAliases pins that no guard may
-// honor one. Honoring slot-form ownership would let a rebind shield or inherit a
-// dead session's claim (#4981/#5241), which is the worse ambiguity. The upstream
-// fix unaliases transient slots so real claims arrive in session-name form,
-// which this set already sees.
+// The identifier set here stays NARROW deliberately: {ID, session_name,
+// configured_named_identity} plus the session's stable alias
+// (stableAssignmentAliasForConfigInfo), which a namepool member or canonical
+// singleton claims under. Widening it to every alias looks attractive — an
+// alias-form claim landing between a drain-ack kill and this close would be
+// stranded in_progress under a dead owner — but it collides with a stronger
+// invariant: a transient pool SLOT alias ("gascity/gc.run-operator-1") is a
+// REBINDING name, not an owner, and TestAssignmentGuardsIgnoreTransientPoolSlotAliases
+// pins that no guard may honor one. Honoring slot-form ownership would let a
+// rebind shield or inherit a dead session's claim (#4981/#5241), which is the
+// worse ambiguity. The upstream fix unaliases transient slots so real claims
+// arrive in session-name form, which this set already sees.
 //
 // The escalation's KILL gate uses the wide set instead
 // (drainAckAssigneeIdentities): over-refusing a kill merely leaves a row wedged,
@@ -4855,9 +4787,22 @@ func sessionHasOpenAssignedWorkForReachableStoreForCloseGate(
 	info sessionpkg.Info,
 ) (bool, error) {
 	identifiers := sessionAssignmentIdentifiersForConfigInfo(info, cfg)
-	return assignedWorkExistsForSession(cityPath, cfg, store, rigStores, info, func(s beads.Store) (bool, error) {
-		return sessionHasOpenAssignedWorkInStoreByIdentifiersForCloseGate(s, identifiers)
+	return seatHasWorkForCloseGate(cityPath, cfg, store, rigStores, info, identifiers)
+}
+
+// seatHasWorkForCloseGate is the close-gate existence probe over identifiers:
+// open or in_progress work, the seat's own drain step excluded.
+func seatHasWorkForCloseGate(cityPath string, cfg *config.City, store beads.Store, rigStores map[string]beads.Store, info sessionpkg.Info, identifiers []string) (bool, error) {
+	q := seatWorkQuery{ids: identifiers, statuses: seatWorkStatuses, keep: notOwnDrainStep}
+	return seatHasWork(cityPath, store, q, func() (bool, error) {
+		return assignedWorkExistsForSession(cityPath, cfg, store, rigStores, info, func(s beads.Store) (bool, error) {
+			return sessionHasOpenAssignedWorkInStoreByIdentifiersForCloseGate(s, identifiers)
+		})
 	})
+}
+
+func notOwnDrainStep(store beads.Store, b beads.Bead) (bool, error) {
+	return !isSessionOwnDrainStepBead(store, b), nil
 }
 
 func sessionHasOpenAssignedWorkInStoreByIdentifiersForCloseGate(store beads.Store, identifiers []string) (bool, error) {
@@ -4985,6 +4930,17 @@ func sessionHasAwakeAssignedWorkForReachableStore(
 	info sessionpkg.Info,
 ) (bool, error) {
 	identifiers := sessionAssignmentIdentifiersForConfigInfo(info, cfg)
+	if idx := seatWorkIndexFor(cityPath, store); idx != nil {
+		// Readiness is not the index's to answer, so it only picks the legs: a
+		// leg with no open or in_progress row for the seat holds no awake work.
+		legs, unknown := idx.stores(seatWorkQuery{ids: identifiers, statuses: seatWorkStatuses})
+		for _, s := range legs {
+			if has, err := sessionHasAwakeAssignedWorkInStoreByIdentifiers(s, identifiers); err != nil || has {
+				return has, err
+			}
+		}
+		return false, unknown
+	}
 	return assignedWorkExistsForSession(cityPath, cfg, store, rigStores, info, func(s beads.Store) (bool, error) {
 		return sessionHasAwakeAssignedWorkInStoreByIdentifiers(s, identifiers)
 	})
@@ -5056,8 +5012,20 @@ func firstOpenClaimableAssignedWorkBeadForReachableStore(
 	now time.Time,
 ) (beads.Bead, bool, error) {
 	identifiers := sessionAssignmentIdentifiersForConfigInfo(info, cfg)
-	return firstAssignedWorkBeadForSession(cityPath, cfg, store, rigStores, info, func(s beads.Store) (beads.Bead, bool, error) {
-		return firstOpenClaimableAssignedWorkBeadInStoreByIdentifiers(s, identifiers, now)
+	if now.IsZero() {
+		now = time.Now()
+	}
+	q := seatWorkQuery{ids: identifiers, statuses: []string{"open"}, keep: func(s beads.Store, b beads.Bead) (bool, error) {
+		if isSessionOwnDrainStepBead(s, b) {
+			return false, nil
+		}
+		suppress, err := openAssignedRowProvablyNonClaimable(s, b, now)
+		return !suppress, err
+	}}
+	return seatFirstWork(cityPath, store, q, func() (beads.Bead, bool, error) {
+		return firstAssignedWorkBeadForSession(cityPath, cfg, store, rigStores, info, func(s beads.Store) (beads.Bead, bool, error) {
+			return firstOpenClaimableAssignedWorkBeadInStoreByIdentifiers(s, identifiers, now)
+		})
 	})
 }
 
@@ -5193,8 +5161,11 @@ func firstInProgressAssignedWorkBeadForReachableStore(
 	info sessionpkg.Info,
 ) (beads.Bead, bool, error) {
 	identifiers := sessionAssignmentIdentifiersForConfigInfo(info, cfg)
-	return firstAssignedWorkBeadForSession(cityPath, cfg, store, rigStores, info, func(s beads.Store) (beads.Bead, bool, error) {
-		return firstInProgressAssignedWorkBeadInStoreByIdentifiers(s, identifiers)
+	q := seatWorkQuery{ids: identifiers, statuses: []string{"in_progress"}, keep: notOwnDrainStep}
+	return seatFirstWork(cityPath, store, q, func() (beads.Bead, bool, error) {
+		return firstAssignedWorkBeadForSession(cityPath, cfg, store, rigStores, info, func(s beads.Store) (beads.Bead, bool, error) {
+			return firstInProgressAssignedWorkBeadInStoreByIdentifiers(s, identifiers)
+		})
 	})
 }
 
@@ -5681,6 +5652,17 @@ func collectSessionAssignedWorkInfo(cityPath string, cfg *config.City, store bea
 	identifiers := sessionAssignmentIdentifiersForConfigInfo(info, cfg)
 	seen := make(map[string]struct{})
 	out := make([]strandedAssignedWork, 0, 4)
+	if idx := seatWorkIndexFor(cityPath, store); idx != nil {
+		hits, err := idx.match(seatWorkQuery{ids: identifiers, statuses: seatWorkStatuses}, false)
+		for _, hit := range hits {
+			// First leg wins, as below.
+			if _, dup := seen[hit.bead.ID]; !dup {
+				seen[hit.bead.ID] = struct{}{}
+				out = append(out, strandedAssignedWork{bead: hit.bead, store: hit.store})
+			}
+		}
+		return out, err
+	}
 	collect := func(s beads.Store) error {
 		if s == nil {
 			return nil
@@ -5761,6 +5743,10 @@ func sessionHasOpenAssignedWorkInStores(cityPath string, cfg *config.City, store
 // first leg that answers. It fails CLOSED on a leg that went dark for the same
 // reason assignedWorkExistsForSession does — the callers are close decisions.
 func sessionHasAssignedWorkInStoresForStatuses(cityPath string, cfg *config.City, store beads.Store, rigStores map[string]beads.Store, identifiers []string, statuses []string) (bool, error) {
+	if idx := seatWorkIndexFor(cityPath, store); idx != nil {
+		hits, err := idx.match(seatWorkQuery{ids: identifiers, statuses: statuses}, true)
+		return len(hits) > 0, err
+	}
 	plan, err := assignedWorkSweepPlan(cityPath, cfg, store, rigStores, identifiers)
 	if err != nil {
 		return false, err
@@ -6455,102 +6441,11 @@ func shouldBeginIdleDrainInfo(
 	return lastActivity.IsZero() || !lastActivity.After(probe.completedAt), nil
 }
 
-// idleRespawnDrainReason marks a drain begun on an idle session that is awake
-// only because it owns ready assigned work. The session sleeps (its bead stays
-// open, never closed) so resume-on-ready re-spawns it fresh to run that work.
-// The reason is non-cancelable (drainReasonCancelable) so the persistent
-// assigned-work demand cannot undo the drain before the session sleeps.
-const (
-	idleRespawnDrainReason         = "idle-respawn"
-	maxIdleRespawnAttemptsPerBead  = 1
-	idleRespawnAttemptsMetadataKey = "idle_respawn_attempts"
-	idleRespawnBeadIDMetadataKey   = "idle_respawn_bead_id"
-)
-
-// idleAssignedWorkOnly reports whether a session's sole reason to be awake is
-// owning assigned work — the case eligible to sleep-and-respawn rather than
-// stay pinned awake-but-idle.
-func idleAssignedWorkOnly(eval wakeEvaluation) bool {
-	return eval.Reason == "assigned-work" && len(eval.Reasons) == 1 && containsWakeReason(eval.Reasons, WakeWork)
-}
-
-// idleRespawnEligible applies the non-negotiable safety gates before an idle
-// probe can recycle a session. Only ready open work qualifies: a live claim
-// holder may be waiting on a background tool or subagent even when its prompt
-// looks idle. The same configured duration used by ordinary idle sleep must
-// also have elapsed.
-func idleRespawnEligible(info sessionpkg.Info, eval wakeEvaluation, now time.Time) bool {
-	if !idleAssignedWorkOnly(eval) || eval.AssignedWorkClaimed || strings.TrimSpace(eval.AssignedWorkBeadID) == "" || eval.Policy.Duration <= 0 {
-		return false
-	}
-	idleSince, err := time.Parse(time.RFC3339, strings.TrimSpace(info.DetachedAt))
-	return err == nil && !idleSince.IsZero() && now.Sub(idleSince) >= eval.Policy.Duration
-}
-
-func idleRespawnAttemptAvailable(info sessionpkg.Info, assignedBeadID string) bool {
-	if strings.TrimSpace(info.IdleRespawnBeadID) != strings.TrimSpace(assignedBeadID) {
-		return true
-	}
-	attempts, err := strconv.Atoi(info.IdleRespawnAttempts)
-	return err != nil || attempts < maxIdleRespawnAttemptsPerBead
-}
-
-// beginIdleRespawnDrainIfIdle drains an alive session that is awake only for
-// assigned work to asleep when a completed idle probe proves its agent idle, so
-// resume-on-ready can re-spawn it fresh. It returns true when a drain was begun.
-// The gate consumes the completed idle probe (shouldBeginIdleDrainInfo clears it
-// after reading it), but once the drain is begun it is deliberately never
-// canceled on the wake path for these sessions — that cancel is what previously
-// pinned them awake-but-idle.
-func beginIdleRespawnDrainIfIdle(
-	info sessionpkg.Info,
-	eval wakeEvaluation,
-	dt *drainTracker,
-	sp runtime.Provider,
-	sessFront *sessionpkg.Store,
-	clk clock.Clock,
-) (bool, sessionpkg.MetadataPatch, error) {
-	if !idleRespawnEligible(info, eval, clk.Now()) {
-		return false, nil, nil
-	}
-	// Restrict to pool sessions on the interactive-resume sleep path. Named
-	// sessions are materialized by the named-session loop, not pool respawn, and
-	// non-interactive sessions do not re-spawn from a fresh prompt (and
-	// shouldBeginIdleDrainInfo short-circuits true for them without a probe). Both
-	// keep their existing "stay awake with assigned work" behavior.
-	if isNamedSessionInfo(info) || eval.Policy.Class == config.SessionSleepNonInteractive {
-		return false, nil, nil
-	}
-	if !idleRespawnAttemptAvailable(info, eval.AssignedWorkBeadID) {
-		dt.clearIdleProbe(info.ID)
-		return false, nil, nil
-	}
-	shouldBegin, err := shouldBeginIdleDrainInfo(info, eval, dt, sp)
-	if err != nil {
-		return false, nil, err
-	}
-	if !shouldBegin {
-		return false, nil, nil
-	}
-	patch := sessionpkg.MetadataPatch{
-		idleRespawnAttemptsMetadataKey: "1",
-		idleRespawnBeadIDMetadataKey:   strings.TrimSpace(eval.AssignedWorkBeadID),
-	}
-	if sessFront == nil {
-		return false, nil, errors.New("session store is unavailable")
-	}
-	if err := sessFront.ApplyPatch(info.ID, patch); err != nil {
-		return false, nil, fmt.Errorf("record idle-respawn attempt: %w", err)
-	}
-	return beginSessionDrainInfo(info, sp, dt, idleRespawnDrainReason, clk, defaultDrainTimeout), patch, nil
-}
-
 func selectIdleProbeTargets(
 	wakeTargets []wakeTarget,
 	wakeEvals map[string]wakeEvaluation,
 	dt *drainTracker,
 	infoByID map[string]sessionpkg.Info,
-	now time.Time,
 ) map[string]bool {
 	targets := make(map[string]bool)
 	if dt == nil {
@@ -6585,32 +6480,10 @@ func selectIdleProbeTargets(
 			continue
 		}
 		eval, ok := wakeEvals[target.info.ID]
-		if !ok || !eval.Policy.enabled() {
-			continue
-		}
-		// Probe a session that is either idle with no wake demand (the original
-		// case) OR awake solely for assigned work. The latter must be probed so
-		// an idle assigned-work session can sleep-and-respawn (resume-on-ready)
-		// instead of staying pinned awake-but-idle.
-		if (len(eval.Reasons) != 0 || !eval.ConfigSuppressed) && !idleAssignedWorkOnly(eval) {
-			continue
-		}
-		// Named sessions awake solely for assigned work are materialized by the
-		// named-session loop, not pool respawn: beginIdleRespawnDrainIfIdle
-		// refuses to drain them (mirrors this guard exactly). A probe started
-		// for that case is never consumed by any clear site, so the
-		// dt.idleProbes[id] != nil guard above would then block every future
-		// probe for this session ID permanently. Named sessions idle with no
-		// wake demand at all (eval.Reasons empty) are unaffected — they still
-		// need probing for their own ordinary "idle"-reason drain path.
-		if idleAssignedWorkOnly(eval) && isNamedSessionInfo(infoByID[target.info.ID]) {
+		if !ok || len(eval.Reasons) > 0 || !eval.ConfigSuppressed || !eval.Policy.enabled() {
 			continue
 		}
 		if eval.Policy.Class == config.SessionSleepNonInteractive {
-			continue
-		}
-		if idleAssignedWorkOnly(eval) && (!idleRespawnEligible(infoByID[target.info.ID], eval, now) ||
-			!idleRespawnAttemptAvailable(infoByID[target.info.ID], eval.AssignedWorkBeadID)) {
 			continue
 		}
 		candidates = append(candidates, target.info.ID)

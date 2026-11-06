@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"reflect"
@@ -104,6 +103,12 @@ func (s *Server) humaHandleSessionCreate(ctx context.Context, input *SessionCrea
 		return nil, apierr.Internal.Msg(err.Error())
 	}
 	agentCfg := createCtx.Agent
+	// The controller's reconciler never starts a demand-only singleton's
+	// session on request, so refuse up front instead of returning 202 for a
+	// bead that would sit start-pending forever (#6858).
+	if msg := demandOnlySingletonCreateRefusal(cfg, agentCfg); msg != "" {
+		return nil, apierr.DemandOnlySingleton.Msg(msg)
+	}
 	alias = createCtx.Alias
 	explicitName := createCtx.ExplicitName
 	workDirQualifiedName := createCtx.Identity
@@ -675,51 +680,27 @@ func providerHasOption(schema []config.ProviderOption, key string) bool {
 	return false
 }
 
-// sessionActionIdempotencyPath scopes an Idempotency-Key to one session
-// action on one target. The target comes from the URL, not the body, so it
-// must be part of the scope or the same key + body against two sessions would
-// collide. PathEscape keeps a crafted target from forging the "/<action>"
-// boundary. The scope is the target as addressed: the same key sent once by
-// alias and once by bead ID is two independent requests.
-func sessionActionIdempotencyPath(target, action string) string {
-	return "/v0/session/" + url.PathEscape(target) + "/" + action
-}
-
 // --- Session Submit ---
 
 // humaHandleSessionSubmit is the Huma-typed handler for POST /v0/session/{id}/submit.
 
 func (s *Server) humaHandleSessionSubmit(ctx context.Context, input *SessionSubmitInput) (*SessionSubmitOutput, error) {
-	// Idempotency: accept (and deliver) at most once per Idempotency-Key. A
-	// replay returns the original 202 body — same request_id and event_cursor —
-	// without starting a second delivery. The target is folded into the scope
-	// because it lives in the URL, not the body.
-	accepted, err := withIdempotency(s.idem, sessionActionIdempotencyPath(input.ID, "submit"), input.IdempotencyKey, input.Body,
-		func() (asyncAcceptedBody, error) {
-			return s.acceptSessionSubmit(ctx, input)
-		})
-	if err != nil {
-		return nil, err
-	}
-	return &SessionSubmitOutput{Body: accepted}, nil
-}
-
-// acceptSessionSubmit validates the submit target, starts the asynchronous
-// delivery, and returns the 202 body.
-func (s *Server) acceptSessionSubmit(ctx context.Context, input *SessionSubmitInput) (asyncAcceptedBody, error) {
 	store := s.state.SessionsBeadStore()
 	if store.Store == nil {
-		return asyncAcceptedBody{}, apierr.ServiceUnavailable.Msg("no bead store configured")
+		return nil, apierr.ServiceUnavailable.Msg("no bead store configured")
 	}
 	if err := s.sessionTargetDeliverable(ctx, store.Store, input.ID); err != nil {
 		if errors.Is(err, session.ErrSessionNotFound) {
-			return asyncAcceptedBody{}, apierr.SessionNotFound.Msg(fmt.Sprintf("session %q not found and not a configured named session", input.ID))
+			return nil, apierr.SessionNotFound.Msg(fmt.Sprintf("session %q not found and not a configured named session", input.ID))
 		}
 		// Ambiguous bare names and configured-name/live-bead conflicts are
 		// deterministic client addressing errors: map them through the resolve
 		// helper so they surface as 409 (matching /stop, /respond, and the
 		// synchronous message twin) instead of a 500 from humaStoreError.
-		return asyncAcceptedBody{}, humaResolveError(err)
+		return nil, humaResolveError(err)
+	}
+	if err := s.rejectPendingInteraction(ctx, store.Store, input.ID); err != nil {
+		return nil, err
 	}
 
 	intent := input.Body.Intent
@@ -729,11 +710,11 @@ func (s *Server) acceptSessionSubmit(ctx context.Context, input *SessionSubmitIn
 
 	reqID, reqIDErr := newRequestID()
 	if reqIDErr != nil {
-		return asyncAcceptedBody{}, apierr.Internal.Msg(reqIDErr.Error())
+		return nil, apierr.Internal.Msg(reqIDErr.Error())
 	}
 	eventCursor, cursorErr := s.currentCityEventCursor()
 	if cursorErr != nil {
-		return asyncAcceptedBody{}, apierr.Internal.Msg(cursorErr.Error())
+		return nil, apierr.Internal.Msg(cursorErr.Error())
 	}
 	message := input.Body.Message
 	sessionTarget := input.ID
@@ -752,7 +733,11 @@ func (s *Server) acceptSessionSubmit(ctx context.Context, input *SessionSubmitIn
 		}
 	}()
 
-	return asyncAcceptedBody{Status: "accepted", RequestID: reqID, EventCursor: eventCursor}, nil
+	out := &SessionSubmitOutput{}
+	out.Body.Status = "accepted"
+	out.Body.RequestID = reqID
+	out.Body.EventCursor = eventCursor
+	return out, nil
 }
 
 // --- Session Messages ---
@@ -760,43 +745,31 @@ func (s *Server) acceptSessionSubmit(ctx context.Context, input *SessionSubmitIn
 // humaHandleSessionMessage is the Huma-typed handler for POST /v0/session/{id}/messages.
 
 func (s *Server) humaHandleSessionMessage(ctx context.Context, input *SessionMessageInput) (*SessionMessageOutput, error) {
-	// Idempotency: accept (and deliver) at most once per Idempotency-Key; see
-	// humaHandleSessionSubmit.
-	accepted, err := withIdempotency(s.idem, sessionActionIdempotencyPath(input.ID, "messages"), input.IdempotencyKey, input.Body,
-		func() (asyncAcceptedBody, error) {
-			return s.acceptSessionMessage(ctx, input)
-		})
-	if err != nil {
-		return nil, err
-	}
-	return &SessionMessageOutput{Body: accepted}, nil
-}
-
-// acceptSessionMessage validates the message target, starts the asynchronous
-// delivery, and returns the 202 body.
-func (s *Server) acceptSessionMessage(ctx context.Context, input *SessionMessageInput) (asyncAcceptedBody, error) {
 	store := s.state.SessionsBeadStore()
 	if store.Store == nil {
-		return asyncAcceptedBody{}, apierr.ServiceUnavailable.Msg("no bead store configured")
+		return nil, apierr.ServiceUnavailable.Msg("no bead store configured")
 	}
 	if err := s.sessionTargetDeliverable(ctx, store.Store, input.ID); err != nil {
 		if errors.Is(err, session.ErrSessionNotFound) {
-			return asyncAcceptedBody{}, apierr.SessionNotFound.Msg(fmt.Sprintf("session %q not found and not a configured named session", input.ID))
+			return nil, apierr.SessionNotFound.Msg(fmt.Sprintf("session %q not found and not a configured named session", input.ID))
 		}
 		// Ambiguous bare names and configured-name/live-bead conflicts are
 		// deterministic client addressing errors: map them through the resolve
 		// helper so they surface as 409 (matching /stop, /respond, and the
 		// synchronous message twin) instead of a 500 from humaStoreError.
-		return asyncAcceptedBody{}, humaResolveError(err)
+		return nil, humaResolveError(err)
+	}
+	if err := s.rejectPendingInteraction(ctx, store.Store, input.ID); err != nil {
+		return nil, err
 	}
 
 	reqID, reqIDErr := newRequestID()
 	if reqIDErr != nil {
-		return asyncAcceptedBody{}, apierr.Internal.Msg(reqIDErr.Error())
+		return nil, apierr.Internal.Msg(reqIDErr.Error())
 	}
 	eventCursor, cursorErr := s.currentCityEventCursor()
 	if cursorErr != nil {
-		return asyncAcceptedBody{}, apierr.Internal.Msg(cursorErr.Error())
+		return nil, apierr.Internal.Msg(cursorErr.Error())
 	}
 	message := input.Body.Message
 	sessionTarget := input.ID
@@ -874,7 +847,11 @@ func (s *Server) acceptSessionMessage(ctx context.Context, input *SessionMessage
 		}
 	}()
 
-	return asyncAcceptedBody{Status: "accepted", RequestID: reqID, EventCursor: eventCursor}, nil
+	out := &SessionMessageOutput{}
+	out.Body.Status = "accepted"
+	out.Body.RequestID = reqID
+	out.Body.EventCursor = eventCursor
+	return out, nil
 }
 
 // --- Session Stop ---
@@ -938,36 +915,25 @@ func (s *Server) humaHandleSessionKill(_ context.Context, input *SessionIDInput)
 // humaHandleSessionRespond is the Huma-typed handler for POST /v0/session/{id}/respond.
 
 func (s *Server) humaHandleSessionRespond(_ context.Context, input *SessionRespondInput) (*SessionRespondOutput, error) {
-	// Idempotency: deliver the interaction response at most once per
-	// Idempotency-Key. The cached value is the resolved session ID, so a replay
-	// rebuilds the identical body without a second Respond (which would fail
-	// with no_pending once the first one cleared the interaction).
-	id, err := withIdempotency(s.idem, sessionActionIdempotencyPath(input.ID, "respond"), input.IdempotencyKey, input.Body,
-		func() (string, error) {
-			store := s.state.SessionsBeadStore()
-			if store.Store == nil {
-				return "", apierr.ServiceUnavailable.Msg("no bead store configured")
-			}
+	store := s.state.SessionsBeadStore()
+	if store.Store == nil {
+		return nil, apierr.ServiceUnavailable.Msg("no bead store configured")
+	}
 
-			id, err := s.resolveSessionIDWithConfig(store.Store, input.ID)
-			if err != nil {
-				return "", humaResolveError(err)
-			}
-
-			// Huma validates Body.Action (minLength:1); no handler guard needed.
-			mgr := s.sessionManager(store.Store)
-			if err := mgr.Respond(id, runtime.InteractionResponse{
-				RequestID: input.Body.RequestID,
-				Action:    input.Body.Action,
-				Text:      input.Body.Text,
-				Metadata:  input.Body.Metadata,
-			}); err != nil {
-				return "", humaSessionManagerError(err)
-			}
-			return id, nil
-		})
+	id, err := s.resolveSessionIDWithConfig(store.Store, input.ID)
 	if err != nil {
-		return nil, err
+		return nil, humaResolveError(err)
+	}
+
+	// Huma validates Body.Action (minLength:1); no handler guard needed.
+	mgr := s.sessionManager(store.Store)
+	if err := mgr.Respond(id, runtime.InteractionResponse{
+		RequestID: input.Body.RequestID,
+		Action:    input.Body.Action,
+		Text:      input.Body.Text,
+		Metadata:  input.Body.Metadata,
+	}); err != nil {
+		return nil, humaSessionManagerError(err)
 	}
 
 	out := &SessionRespondOutput{}
@@ -1061,7 +1027,6 @@ func (s *Server) humaHandleSessionWake(ctx context.Context, input *SessionIDInpu
 	if err != nil {
 		return nil, humaResolveError(err)
 	}
-
 	res, err := session.NewStore(store).WakeSession(id, time.Now().UTC(), session.WakeOpts{RejectClosed: true})
 	if err != nil {
 		if errors.Is(err, session.ErrNotSessionBead) {
@@ -1089,6 +1054,11 @@ func (s *Server) humaHandleSessionWake(ctx context.Context, input *SessionIDInpu
 	sessionName := res.Info.SessionNameMetadata
 	if sessionName != "" {
 		s.state.ClearCrashHistory(sessionName)
+	}
+	// The wake is recorded; refuse to report success for a session only pool
+	// demand can start, and do not start it here (#6858).
+	if msg := demandOnlySingletonWakeRefusal(s.state.Config(), res.Info); msg != "" {
+		return nil, apierr.DemandOnlySingleton.Msg(msg)
 	}
 	handle, err := s.workerHandleForSession(store.Store, id)
 	if err != nil {

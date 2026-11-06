@@ -49,48 +49,42 @@ const (
 	// skip. `go list -deps ./test/acceptance/... ./cmd/gc` names 139 of 166
 	// internal packages, so the filter is now the graph itself.
 	//
-	// Bumped again for one added step in the same job: "Proxied-native
-	// lifecycle and safety" (council pr2 C-F1). TestProxiedNativeLifecycle and
-	// TestProxiedNativeSafety carry //go:build acceptance_a and were selected
-	// by no -run expression in any job, so the proxied-native lane's whole
-	// evidence base — the per-crash-shape ping/recover budgets, foreign-root's
-	// "0 pings, 0 dolt stop", the no-spawn positive control, both no-migrate
-	// rows and the author-at-commit pin — was a local one-off no regression
-	// could fail. Reviewed delta: one `go test` step, same job, same tooling,
-	// no new trigger and no new permission.
-	//
-	// Bumped again to split that step into its own job (round3 D-F17). The
-	// topology job's four step -timeouts summed to 115 minutes against its own
-	// 90-minute cap, so a slow-but-live run was canceled by the job timeout
-	// and lost its `--- FAIL` line and tee'd log. Reviewed delta: the topology
-	// job's -timeouts become 30/15/30 (75 under 90); the lifecycle and safety
-	// step moves to a new "Beads / proxied-native acceptance" job with the same
-	// needs, the same beads_topology `if`, the same runner, env, bd build and
-	// verify steps, one -timeout 45m test step under timeout-minutes 60, and a
-	// skip summary; ci-required needs the new job and allows its skip exactly
-	// as it does the topology job's. No new trigger and no new permission.
-	// Merged with main's reviewed delta: cmd-gc-productmetrics-testhook
-	// timeout-minutes 5 -> 12 (#6396: canceled at the 5-minute budget with no
-	// failing test).
+	// reviewed delta: cmd-gc-productmetrics-testhook timeout-minutes 5 -> 12
+	// (#6396: canceled at the 5-minute budget with no failing test).
 	//
 	// Bumped again (#6385): the integration path filter also matches
 	// internal/bootstrap/packs/core/assets/scripts/** so a reaper.sh-only
 	// change runs the real-Dolt reaper tests. Reviewed delta: one filter path,
 	// no new job, trigger or permission.
-	expectedCIExecutionHash     = "7bf12250c2b6d756458cc48e70fd716b01e517fa4d629f237b542aa8f67cb139"
+	//
+	// Bumped again (F9 backport): beads-topology-acceptance gains one step
+	// running TestBeadsProxiedIgnoresUserLevelSharedServer (-timeout 15m) and
+	// its job cap moves 90 -> 110 minutes (release step budget 95). Reviewed
+	// delta: one test step and the cap, no new job, trigger or permission.
+	//
+	// Bumped for the Beads v1.3.0 -> v1.3.1-rc.2 -> v1.3.1 pins: every job's
+	// BD_VERSION env value moves to the new tag. Reviewed delta: that value only.
+	// Then the Dolt 2.1.7 -> 2.2.0 pin (#7070): job DOLT_VERSION env values only.
+	// Then (#7087, beads#7037) the topology job's shared-server step -run also
+	// selects TestBlockedRepairOnProxiedCityAndRig. Reviewed delta: one -run
+	// alternative, no new job, step, trigger or permission.
+	// Then Beads v1.3.1 -> v1.3.2 for 1.5.1 (after the release-only
+	// v1.3.2-rc.2 and -rc.3 validation pins): BD_VERSION env values only.
+	expectedCIExecutionHash     = "ce1690d6b730284faba7f117cbe207f4556ed9f3b7e936b899f7f45d80f2f121"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
-	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (round3 review,
-	// completeness) one new job, beads-proxied-perf: ubuntu-latest,
-	// timeout-minutes 60, env GC_REQUIRE_ACCEPTANCE_TOOLING=1 and
-	// GC_ACCEPTANCE_PERF=1, the setup action with dolt and no released bd, the
-	// PR jobs' resolve-pin / build-bd-from-BD_CURRENT_REF / verify steps
-	// verbatim, and one `go test -tags acceptance_a -timeout 45m -run
-	// 'TestBeadsProxiedDefault$'` step. No new trigger, no new permission, no
-	// provider selector. Then (v1.5.0 Tier C first-run drain) the tier-c job's
-	// -run selector gained TestFreshInit_SlingSpawnsDefaultPoolWorker and
+	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (v1.5.0 Tier C
+	// first-run drain) the tier-c job's -run selector gained
+	// TestFreshInit_SlingSpawnsDefaultPoolWorker and
 	// TestFreshInit_ClaudeUnrestricted, mirroring RC Gate's acceptance C shards;
 	// same job, env, secrets and runner.
-	expectedNightlyExecutionHash = "54aa1f894d2c3167efb3bb5b439b3d76f00dc1c5d5abd92a3247ae4d1bc604bb"
+	// Bumped for the Beads v1.3.0 -> v1.3.1-rc.2 -> v1.3.1 pins: the workflow
+	// and job BD_VERSION env values only. Then (#7070) the Dolt 2.1.7 -> 2.2.0
+	// pin (DOLT_VERSION env values) and one bundled-pack-pins step,
+	// `scripts/check-embedded-pins --skip-bundled`. No new job, trigger or
+	// permission. Then Beads v1.3.1 -> v1.3.2 for 1.5.1
+	// (after the v1.3.2-rc.2 and -rc.3 validation pins): BD_VERSION env values
+	// only.
+	expectedNightlyExecutionHash = "85679bbab57c18732d42e263b82955a3495c72df4c6f4d775f3b0ce14cfc669b"
 	expectedSetupActionHash      = "8f2d6b3a57f11d4f33a41211b1d3d5362d1437ba40c7b6db068abb98e731e5ac"
 )
 

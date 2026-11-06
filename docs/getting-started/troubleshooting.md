@@ -90,6 +90,51 @@ per-city `.gc/system/packs` tree, adds the missing pinned import(s) to
 `pack.toml`, and refreshes `packs.lock` and the cache. Leftover
 `.gc/system/packs` directories on disk are pruned automatically.
 
+## `gascity-pack-binding` Doctor Warning
+
+Cities created by gc v1.4.x import the public Gas City pack under the key
+`gascity`:
+
+```toml
+[imports.gascity]
+source = "https://github.com/gastownhall/gascity-packs/tree/main/gascity"
+```
+
+The import key namespaces the pack's commands and skills, and the pack
+ecosystem is written against `gc`: the pack documents skill `gc.mayor`, and
+role prompts in Gas City pack releases after 0.1.6 run `gc gc claim`. Under
+`[imports.gascity]` that command is `gc gascity claim`, so role workers fail
+their first claim once the pack is bumped past 0.1.6. Current `gc init` writes
+`[imports.gc]`.
+
+`gc doctor` reports this as a warning; the city keeps working at the pinned
+0.1.6 pack. Run:
+
+```bash
+gc doctor --fix
+```
+
+The `gascity-pack-binding` check renames the key to `[imports.gc]` in
+`pack.toml` (or in a city.toml root `[imports]` override), keeping the source,
+version, and every other field. `packs.lock` is keyed by source, so no
+reinstall is needed. The check identifies the pack by its source (any https,
+http, or SSH spelling of `gastownhall/gascity-packs` with the `gascity` pack
+directory), not by the key name, so a fork or a different pack bound as
+`gascity` is left alone, and it never
+touches rig imports or `[defaults.rig.imports]`.
+
+The fix changes nothing and explains why when:
+
+- `[imports.gc]` already imports a different pack. Rename one of the imports
+  by hand.
+- `[imports.gc]` already imports the Gas City pack with a different version or
+  settings. Remove one of the two imports by hand. An exact duplicate (same
+  source and version) is removed automatically.
+- A string value in `pack.toml` or `city.toml` is shaped like a
+  `gascity.`-qualified name, for example a patch targeting `gascity.<agent>`.
+  The message names the file and key. Update the value to `gc.` and rerun, or
+  rename the import by hand if the value is unrelated. Comments are ignored.
+
 ## "command not found" After Install
 
 If `gc` is installed but your shell cannot find it, the binary is not on your
@@ -505,19 +550,21 @@ same kind of hard error — delegation is a systemd contract.
 
 ## JSONL Archive Push Failures
 
-The core pack runs `jsonl-export` every 15 minutes to dump each bead
-database to a text-diffable JSONL snapshot inside a local git repository
-(the "JSONL archive"). The archive serves as a disaster-recovery backup:
-if the live Dolt server loses data, the last-known-good bead graph can be
-reconstructed from the archive's commit history.
+The core pack runs `jsonl-export` every 15 minutes to export each bead
+store (the city and every rig) with `bd export` into a text-diffable JSONL
+snapshot inside a local git repository (the "JSONL archive"): one issue per
+line, with its labels, dependencies and comments. The archive serves as a
+disaster-recovery backup: a snapshot from any commit restores with
+`gc bd import <file>`.
 
 `jsonl-export` (every 15 minutes) and `reaper` (every 30 minutes) ship in
 the core pack, so they are active in every city by default — including
 cities that previously ran them only via the opt-in gastown maintenance
-pack. On cities without a Dolt target (for example `[beads]
-provider = "file"`), both orders skip with a one-line `no managed dolt
-target for this city` message instead of running. To turn them off
-entirely, skip them by name in `city.toml`:
+pack. Both reach every bead store through `gc bd`, so they work the same on
+bd-owned proxied, gc-managed and mixed cities. On cities whose beads
+provider is not bd (for example `[beads] provider = "file"`), both orders
+skip with a one-line message and an `order.skipped` event instead of
+running. To turn them off entirely, skip them by name in `city.toml`:
 
 ```toml
 [orders]
@@ -642,9 +689,20 @@ environment, so set these at orchestrator start to customize routing:
 - `GC_ESCALATE_SEND_TIMEOUT_SECS` — wall-clock bound on one escalation
   send (default: 30). The wake can outlive the send it follows, and
   escalations run inline in maintenance orders, so the bound keeps a slow
-  wake from stalling the run that raised the alarm. The mail is written
-  before the wake blocks, so a tripped bound costs the wake, not the
-  message, and the script still exits 0.
+  wake from stalling the run that raised the alarm. `gc mail send` prints
+  `Sent message` once the mail is written, before the wake. A bound that
+  trips after that line costs at most the wake, never the message, and the
+  script still exits 0. A bound that trips before it means the mail may not
+  exist, for any recipient: the script exits non-zero and the next run
+  sends again.
+- `GC_ESCALATE_REMINDER_SECONDS` — how long an unchanged incident stays
+  quiet before it is mailed again (default: 86400, one day). See
+  [Why a maintenance alert did not repeat](#why-a-maintenance-alert-did-not-repeat).
+- `GC_ESCALATE_INCIDENT_DIR` — where incident state is kept (default:
+  `<city>/.gc/incidents`).
+- `GC_ESCALATE_NOW_EPOCH` — test-only: pins the script's clock. Leave it
+  unset; a fixed clock never reaches the reminder interval, so an unchanged
+  incident is never mailed again.
 - `GC_MAINTENANCE_DONE_TARGET` — session target to nudge with
   `MAINTENANCE_DONE:`/warn summaries when a maintenance run completes
   (default: unset, no completion nudge). Deployments that relied on the
@@ -673,6 +731,51 @@ host is down for scheduled maintenance), set
 restart the city with `gc restart`. That bumps the escalation threshold
 from 3 to 99, which at the current 15-minute tick rate is ~24 hours of
 silence.
+
+### Why a maintenance alert did not repeat
+
+A maintenance order that keeps finding the same problem would otherwise mail
+it on every run: 48 times a day for the 30-minute `reaper` order. So two
+orders raise their failures as **incidents**: an alert that is unchanged since
+it was last mailed stays quiet for `GC_ESCALATE_REMINDER_SECONDS` (default:
+one day). A change in what failed mails at once, and a clean run resolves the
+incident, so the next failure mails at once too.
+
+| Order | Incident key | Mails again sooner when |
+| --- | --- | --- |
+| `mol-dog-backup` | `dolt-backup:required-sync` | the failing databases or their diagnostics change |
+| `reaper` | `reaper:anomalies` | the anomalies change; a stale backup that only grows older does not count |
+
+A quiet run says so in its output:
+
+```
+escalate: incident reaper:anomalies unchanged since 2026-10-08T09:00:00Z; next reminder after 2026-10-09T09:00:00Z
+```
+
+The backup order's missing-`flock` and offsite-publication alerts are not
+incidents and still mail on every run.
+
+Deduplication is best-effort. When the incident state cannot be read or
+written, the alert is mailed anyway, and a send that fails is not recorded,
+so the next run sends it again. To make the next run mail an incident at
+once, delete its state file. From the city directory:
+
+```bash
+# Forget one incident...
+rm -f "$(grep -l '^key=reaper:anomalies$' .gc/incidents/*.state)"
+# ...or all of them.
+rm -f .gc/incidents/*.state
+```
+
+A pack that overrides `escalate.sh` receives `--incident-key KEY
+--fingerprint F` on an alert and `--resolve-incident KEY` on a clean run. The
+override must accept or ignore those flags and must send nothing for
+`--resolve-incident`. An override written before incident keys, which rejects
+the flags as a usage error (exit 2, or an error that names the flag), still
+alerts: the order sends the alert again without the flags, so it is mailed on
+every run instead of deduplicated. The order's output then names the override
+as one that predates incident keys; run the order by hand to see it, for
+example `gc order run reaper`.
 
 ## WSL (Windows Subsystem for Linux)
 

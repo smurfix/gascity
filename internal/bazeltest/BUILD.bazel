@@ -2,11 +2,7 @@ load("@rules_go//go:def.bzl", "go_library")
 
 go_library(
     name = "bazeltest",
-    srcs = [
-        "bazeltest.go",
-        "lock_other.go",
-        "lock_unix.go",
-    ],
+    srcs = ["bazeltest.go"],
     importpath = "github.com/gastownhall/gascity/internal/bazeltest",
     visibility = ["//:__subpackages__"],
 )

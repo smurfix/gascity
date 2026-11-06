@@ -234,7 +234,6 @@ type hookCommandOptions struct {
 	Claim      bool
 	DrainAck   bool
 	JSON       bool
-	DrainAckFn hookDrainAckFunc
 }
 
 // cmdHook is the CLI entry point for gc hook. Resolves the agent from
@@ -328,16 +327,9 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 		}
 	}
 
-	st, err := loadSuspensionState(fsys.OSFS{}, cityPath)
-	if err != nil {
-		fmt.Fprintf(stderr, "gc hook: loading suspension state: %v\n", err) //nolint:errcheck
-		return 1
-	}
+	st, _ := loadSuspensionState(fsys.OSFS{}, cityPath)
 	if citySuspendedWithState(cfg, st) {
 		fmt.Fprintln(stderr, "gc hook: city is suspended") //nolint:errcheck // best-effort stderr
-		if opts.Claim {
-			return writeHookClaimSuspensionDrain(hookClaimReasonCitySuspended, opts, stdout, stderr)
-		}
 		return 1
 	}
 
@@ -374,17 +366,8 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 		return 1
 	}
 
-	if scope, name, suspended := agentSuspensionCauseWith(cfg, cityPath, &a, st); suspended {
-		reason := hookClaimReasonAgentSuspended
-		if scope == "rig" {
-			fmt.Fprintf(stderr, "gc hook: rig %q is suspended\n", name) //nolint:errcheck
-			reason = hookClaimReasonRigSuspended
-		} else {
-			fmt.Fprintf(stderr, "gc hook: agent %q is suspended\n", agentName) //nolint:errcheck
-		}
-		if opts.Claim {
-			return writeHookClaimSuspensionDrain(reason, opts, stdout, stderr)
-		}
+	if isAgentEffectivelySuspendedWith(cfg, cityPath, &a, st) {
+		fmt.Fprintf(stderr, "gc hook: agent %q is suspended\n", agentName) //nolint:errcheck // best-effort stderr
 		return 1
 	}
 
@@ -598,9 +581,7 @@ func fenceHookClaimSession(cityPath string, cfg *config.City, sessionID string, 
 // hiccup is not mislabeled as staleness AND a vanished session is not laundered
 // into an infrastructure hiccup that lets a stale runtime reach the claim path.
 func classifyHookClaimSession(cityPath string, cfg *config.City, sessionID, instanceToken string) (hookClaimSessionVerdict, string) {
-	// cfg is the config this one-shot `gc hook` invocation loaded; reuse it
-	// rather than reloading the whole city config inside the open.
-	store, err := openCityStoreAtWithConfig(cityPath, cfg)
+	store, err := openCityStoreAt(cityPath)
 	if err != nil {
 		return hookClaimSessionStoreUnavailable, fmt.Sprintf("opening session store: %v", err)
 	}

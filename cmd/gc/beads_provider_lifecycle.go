@@ -257,6 +257,13 @@ func startBeadsLifecycle(cityPath, _ string, cfg *config.City, stderr io.Writer)
 	}
 	if cityProviderOwned {
 		if cityState.State == providerScopeReady {
+			// The provider script pins a ready scope out of bd's shared-server
+			// mode by reading this pin, so it has to be in place before the
+			// start op runs bd (a city initialized by a build that did not
+			// write it is repaired here).
+			if err := ensureGCOwnedProxiedScopeSharedServerOff(cityPath, cityPath); err != nil {
+				return err
+			}
 			if err := ensureBeadsProvider(cityPath); err != nil {
 				return fmt.Errorf("provider-owned bead store: %w", err)
 			}
@@ -855,8 +862,19 @@ func initAndHookDir(cityPath, dir, prefix string) error {
 		if !strings.HasPrefix(provider, "exec:") {
 			return fmt.Errorf("provider-owned scope %q requires an exec beads provider", dir)
 		}
+		// A ready scope's init op is the provider `start` (a bd ping), and the
+		// script pins bd's shared-server mode off from this pin: write it first
+		// so a scope initialized by a build that wrote none is never pinged
+		// unpinned. No-op for an unmaterialized scope; re-applied after init,
+		// which rewrites config.yaml.
+		if err := ensureGCOwnedProxiedScopeSharedServerOff(cityPath, dir); err != nil {
+			return err
+		}
 		pending, err := runProviderOwnedScopeInit(cityPath, dir, prefix, strings.TrimPrefix(provider, "exec:"))
 		if err != nil {
+			return err
+		}
+		if err := ensureGCOwnedProxiedScopeSharedServerOff(cityPath, dir); err != nil {
 			return err
 		}
 		registerProviderOwnedScopeCustomTypes(cityPath, dir)
@@ -887,6 +905,9 @@ func initAndHookDir(cityPath, dir, prefix string) error {
 		return err
 	}
 	if err := normalizeCanonicalBdScopeFilesForInit(cityPath, dir, prefix, doltDatabase); err != nil {
+		return err
+	}
+	if err := ensureGCOwnedProxiedScopeSharedServerOff(cityPath, dir); err != nil {
 		return err
 	}
 	if cityUsesBdStoreContract(cityPath) && currentResolvableManagedDoltPort(cityPath) != "" {
@@ -1186,20 +1207,6 @@ func runProviderOwnedLifecycleOpContext(parent context.Context, cityPath, op str
 }
 
 func runProviderOwnedScopeLifecycleOpContext(parent context.Context, cityPath, scopeRoot, op string) error {
-	return runProviderOwnedScopeLifecycleOpGuarded(parent, cityPath, scopeRoot, op, nil)
-}
-
-// runProviderOwnedScopeLifecycleOpGuarded is runProviderOwnedScopeLifecycleOpContext
-// with a precondition checked while the per-city lifecycle slot is HELD, after
-// any wait for it and before the provider script runs. A non-nil error from it
-// is returned as-is and nothing is run.
-//
-// It exists for a verb aimed at a particular state that another holder of the
-// slot may change while this one queues: the proxied admission recover, whose
-// target generation the health loop's own recover of the same zombie may have
-// replaced with a healthy proxy by the time the slot is granted (round4
-// review F3).
-func runProviderOwnedScopeLifecycleOpGuarded(parent context.Context, cityPath, scopeRoot, op string, precondition func() error) error {
 	provider := beadsProvider(cityPath)
 	if !strings.HasPrefix(provider, "exec:") {
 		return fmt.Errorf("provider-owned scope requires an exec beads provider")
@@ -1225,11 +1232,6 @@ func runProviderOwnedScopeLifecycleOpGuarded(parent context.Context, cityPath, s
 		return err
 	}
 	defer release()
-	if precondition != nil {
-		if err := precondition(); err != nil {
-			return err
-		}
-	}
 	env, err := providerLifecycleProcessEnvForScopeInitWithError(cityPath, scopeRoot, provider)
 	if err != nil {
 		return err
@@ -1615,31 +1617,10 @@ func runProviderOwnedOpStrict(parent context.Context, timeout time.Duration, scr
 		if msg == "" {
 			msg = err.Error()
 		}
-		text := fmt.Sprintf("provider-owned beads %s: %s", op, msg)
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			return &providerOpExitError{text: text, exit: exitErr}
-		}
-		return errors.New(text)
+		return fmt.Errorf("provider-owned beads %s: %s", op, msg)
 	}
 	return nil
 }
-
-// providerOpExitError is a provider-owned op whose script RAN and exited
-// non-zero before gc's deadline: the text runProviderOwnedOpStrict has always
-// returned, now with the child's exit status as its cause instead of dropped.
-//
-// The proxied lane needs that cause to tell bd's own answer from gc's
-// contention (see markProviderReportedFailure). Everything else reads the text
-// alone, which is unchanged.
-type providerOpExitError struct {
-	text string
-	exit *exec.ExitError
-}
-
-func (e *providerOpExitError) Error() string { return e.text }
-
-func (e *providerOpExitError) Unwrap() error { return e.exit }
 
 func ensureBeadsProvider(cityPath string) error {
 	if owned, err := cityScopeProviderOwned(cityPath); err != nil {
@@ -1711,7 +1692,22 @@ func ensureBeadsProvider(cityPath string) error {
 // idempotent on bd v1.3.0-rc.2, so a repeated gc stop is a clean no-op. It
 // must remain the LAST teardown step: bd restarts a proxied scope's proxy and
 // Dolt child on any read, so a reader that outlives this call undoes it.
+//
+// For that reason it first stops the city's nudge pollers, the long-lived
+// readers the city itself spawns (#6857), and then stops the store even if a
+// poller could not be stopped.
 func shutdownBeadsProvider(cityPath string) error {
+	pollersErr := stopCityNudgePollers(cityPath)
+	storeErr := stopBeadsProviderBackend(cityPath)
+	if pollersErr == nil {
+		return storeErr
+	}
+	return errors.Join(fmt.Errorf("stopping nudge pollers: %w", pollersErr), storeErr)
+}
+
+// stopBeadsProviderBackend stops the bead store's backing service. See
+// shutdownBeadsProvider, its only caller.
+func stopBeadsProviderBackend(cityPath string) error {
 	if owned, err := cityScopeProviderOwned(cityPath); err != nil {
 		return err
 	} else if owned {
@@ -2000,6 +1996,10 @@ func initDefaultRigBdStore(cityPath, dir, prefix, doltDatabase string) error {
 	args := []string{"init", "-p", prefix, "--skip-hooks"}
 	if scopeInitUsesProxiedDoltMode(cityPath, dir) {
 		env["BEADS_DOLT_PROXIED_SERVER"] = "1"
+		// bd init under a user-level dolt.shared-server: true would root the
+		// new proxy in ~/.beads/shared-server and persist that choice into the
+		// scope's config.yaml. See applyProxiedSharedServerOptOut.
+		applyProxiedSharedServerOptOut(env)
 		// Idle-never is not an optimization, it is D3: without it bd retires
 		// the proxy and its Dolt child after 30s quiet and every later command
 		// pays a cold start. It also has to be passed for bd to write the
@@ -2051,7 +2051,7 @@ func finalizeCanonicalBdScopeInit(cityPath, dir, prefix, doltDatabase string) er
 	// that path can run direct SQL preflight and would either fail before the
 	// proxy is ready or accidentally create a second managed server.
 	if scopeInitUsesProxiedDoltMode(cityPath, dir) {
-		return nil
+		return ensureGCOwnedProxiedScopeSharedServerOff(cityPath, dir)
 	}
 	store, err := openStoreAtForCity(dir, cityPath)
 	if err != nil {
@@ -3526,6 +3526,8 @@ func providerLifecycleProcessEnvFromBase(cityPath, provider string, env []string
 		}
 		if entry.Intent.Transport == "proxied" {
 			applyProxiedDoltEnv(envMap)
+			// A journaled, initializing scope is gc-owned by construction.
+			applyProxiedSharedServerOptOut(envMap)
 		}
 		return mergeRuntimeEnv(nil, envMap), nil
 	}
