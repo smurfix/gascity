@@ -1,12 +1,20 @@
 #!/usr/bin/make -f
 
-VERSION := 1.3.3
+# Version comes from the closest git tag, matching the Makefile's proven
+# recipe (Makefile:24). Never hardcode a version string here.
+VERSION := $(shell tag=$$(git describe --tags --exact-match 2>/dev/null || true); if [ -n "$$tag" ]; then printf '%s' "$$tag" | sed 's/^v//'; else echo dev; fi)
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
-DATE := $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
+DATE := $(shell git show -s --format=%cI HEAD 2>/dev/null || echo unknown)
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)
+export http_proxy=
+export https_proxy=
 
+# Pin the build system: without this, dh's NOOP-promise check for
+# dh_auto_* auto-detects the build system, and with dh-golang installed its
+# constructor leaks GOPATH=obj-* / GO111MODULE=off / GOPROXY=off into dh's
+# environment, which then poisons `make test` (go test in GOPATH mode).
 %:
-	dh $@
+	dh $@ --buildsystem=makefile
 
 override_dh_auto_build:
 	@true
