@@ -612,6 +612,15 @@ func doStartWithNameOverrideJSON(args []string, controllerMode bool, stdout, std
 		fmt.Fprintln(stderr, "gc start: install the missing dependencies, then try again") //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	// bd 1.4 refuses a store still at the bd 1.3 schema, and bd 1.3 a direct
+	// or embedded store that bd 1.4 migrated; gc never migrates a store, so it
+	// refuses the start and prints the operator's steps. The probe reads the
+	// stores only under the controller lock, which it releases before
+	// registration once every read has ended (a read past its deadline is
+	// stopped); a start that cannot take the lock reads none.
+	if refuseSupervisorStartForPendingMigration(cityPath, stderr) {
+		return 1
+	}
 	if status := checkDoltAuthorIdentity(cityPath); status.blocked() {
 		printDoltAuthorIdentityBlock(stderr, "gc start", status)
 		return 1
@@ -760,6 +769,9 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 		fmt.Fprintln(stderr, "gc start: install the missing dependencies, then try again") //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	if refuseStartForPendingMigration(cityPath, stderr, dryRunMode) {
+		return 1
+	}
 	if status := checkDoltAuthorIdentity(cityPath); status.blocked() {
 		printDoltAuthorIdentityBlock(stderr, "gc start", status)
 		return 1
@@ -854,7 +866,7 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 	warmupChecks := buildDoctorChecks(warmupCityPath, cfg, nil, buildDoctorChecksOpts{
 		Stderr:               io.Discard,
 		ControllerRunning:    warmupControllerRunning,
-		SkipCityDoltCheck:    skipRigDoltChecks || (!scopeUsesManagedBdStoreContract(warmupCityPath, warmupCityPath) && !workspaceNeedsCityDoltCheck(warmupCityPath, cfg)),
+		SkipCityDoltCheck:    skipRigDoltChecks || scopeSelectsHTTPBackend(warmupCityPath) || (!scopeUsesManagedBdStoreContract(warmupCityPath, warmupCityPath) && !workspaceNeedsCityDoltCheck(warmupCityPath, cfg)),
 		SkipManagedDoltCheck: managedDoltOpsCheckSkip(warmupCityPath, cfg, nil),
 		SkipRigDoltChecks:    skipRigDoltChecks,
 		SkipStorePreflight:   true,
