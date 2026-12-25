@@ -356,6 +356,8 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 	// that will all fail for the same root cause.
 	if initNeedsBdTooling(cityPath) {
 		register(&doctor.BeadsRoleCheck{})
+		register(newBDVersionRangeDoctorCheck(cityPath))
+		register(newBeadsSchemaMigrationDoctorCheck(cityPath, cfg, cfgErr, storeGate))
 	}
 
 	// Controller check + supervisor HTTP check + session checks. Session
@@ -433,6 +435,9 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 	// Data checks.
 	if cfgErr == nil && cfg != nil {
 		register(doctor.NewBDSplitStoreCheck(cityPath))
+		// WI-5: a native store the running controller stood down mid-run. Reads
+		// the controller's runtime marker only, so it needs no store.
+		register(doctor.NewBeadsNativeStandDownCheck(cityPath))
 		if storeOK {
 			registerCityStoreCheck(doctor.NewBeadsStoreCheck(cityPath, openStoreResultForCity(cityPath)))
 			registerCityStoreCheck(newV2RoutedToNamespaceCheck(cfg, cityPath, storeFactory))
@@ -641,7 +646,7 @@ func doDoctor(opts doctorOpts, stdout, stderr io.Writer) int {
 		}
 	}
 	skipRigDoltChecks := gcDoltSkip()
-	skipCityDoltCheck := skipRigDoltChecks || (!scopeUsesManagedBdStoreContract(cityPath, cityPath) && !workspaceNeedsCityDoltCheck(cityPath, cfg))
+	skipCityDoltCheck := skipRigDoltChecks || scopeSelectsHTTPBackend(cityPath) || (!scopeUsesManagedBdStoreContract(cityPath, cityPath) && !workspaceNeedsCityDoltCheck(cityPath, cfg))
 	skipManagedDoltCheck := managedDoltOpsCheckSkip(cityPath, cfg, cfgErr)
 	// Resolve the rollout-gate snapshot for the doctor section from the on-disk
 	// config plus THIS doctor process's env (Resolve's default LookupEnv); a
